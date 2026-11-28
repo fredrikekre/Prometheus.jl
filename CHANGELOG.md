@@ -5,6 +5,11 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Fixed
+ - Reject duplicate family label names and the reserved `le` label on histogram families
+   during construction, before they can produce invalid samples.
+
 ## [v1.7.0] - 2026-11-28
 ### Added
  - New method `expose(::HTTP.Request, reg = DEFAULT_REGISTRY; compress = true)` that returns

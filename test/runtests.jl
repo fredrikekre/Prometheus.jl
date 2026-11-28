@@ -42,6 +42,30 @@ using Test: @test, @test_logs, @test_throws, @testset
     )
 end
 
+@testset "Family label validation" begin
+    for names in ((:route, :route), ("route", "route"))
+        @test_throws Prometheus.ArgumentError("label names must be unique") Prometheus.LabelNames(names)
+        for C in (Prometheus.Counter, Prometheus.Gauge, Prometheus.Histogram, Prometheus.Summary)
+            r = Prometheus.CollectorRegistry()
+            @test_throws Prometheus.ArgumentError Prometheus.Family{C}("requests", "help", names; registry = r)
+            @test isempty(r.collectors)
+        end
+    end
+    for names in ((:le,), ("le",), @NamedTuple{route::String, le::String})
+        r = Prometheus.CollectorRegistry()
+        @test_throws(
+            Prometheus.ArgumentError("label name \"le\" is reserved for histogram buckets"),
+            Prometheus.Family{Prometheus.Histogram}("latency", "help", names; registry = r),
+        )
+        @test isempty(r.collectors)
+    end
+    # The histogram-specific reservation does not apply to other collectors.
+    for C in (Prometheus.Counter, Prometheus.Gauge, Prometheus.Summary)
+        f = Prometheus.Family{C}("requests", "help", (:le,); registry = nothing)
+        @test f[("value",)] isa C
+    end
+end
+
 @testset "Prometheus.Counter" begin
     # Constructors and implicit registration
     empty!(Prometheus.DEFAULT_REGISTRY.collectors)

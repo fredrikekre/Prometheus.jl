@@ -630,6 +630,7 @@ struct LabelNames{N}
         for label_name in label_names
             verify_label_name(String(label_name))
         end
+        allunique(label_names) || throw(ArgumentError("label names must be unique"))
         return new{N}(label_names)
     end
 end
@@ -704,6 +705,9 @@ struct Family{C, N, F} <: Collector
             return C(metric_name, help, args...; kwargs..., registry = nothing)::C
         end
         labels = LabelNames(label_names)
+        if C === Histogram && :le in labels.label_names
+            throw(ArgumentError("label name \"le\" is reserved for histogram buckets"))
+        end
         N = length(labels.label_names)
         children = Dict{LabelValues{N}, C}()
         lock = ReentrantLock()
@@ -744,6 +748,9 @@ label values encountered a new collector of type `C <: Collector` will be create
       end
       ```
       where the field names are used for the label names.
+
+Label names must be unique. Histogram families must not use `le`, which is reserved for
+bucket boundaries.
 
 **Keyword arguments**
  - `registry :: Prometheus.CollectorRegistry`: the registry in which to register the
