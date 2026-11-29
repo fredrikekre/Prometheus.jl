@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+ - OpenMetrics output omits histogram and summary `_sum` samples after a negative
+   observation, and histogram `_sum` samples whenever bucket thresholds include negative
+   values. These optional sums cannot have counter semantics under OpenMetrics 1.0.0.
+   Negative observations remain accepted and Prometheus text output still includes sums.
+   When a histogram sum is omitted, its `_count` sample is also omitted as required by
+   OpenMetrics; the count remains available in the `+Inf` bucket.
  - `inc(::Counter, NaN)` and `observe(::Union{Histogram, Summary}, NaN)` now throw a
    `Prometheus.ArgumentError` before changing any values, counts, or buckets. Histogram and
    summary observations that would turn the sum into `NaN` (`-Inf` after `Inf`, or vice

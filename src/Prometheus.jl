@@ -329,6 +329,7 @@ mutable struct Histogram <: Collector
     const buckets::Vector{Float64}
     @atomic _count::Int
     @atomic _sum::Float64
+    @atomic _negative_observations::Int
     const bucket_counters::Vector{Threads.Atomic{Int}}
 
     function Histogram(
@@ -347,7 +348,7 @@ mutable struct Histogram <: Collector
         bucket_counters = [Threads.Atomic{Int}(0) for _ in 1:length(buckets)]
         histogram = new(
             verify_metric_name(metric_name), help, buckets,
-            initial_count, initial_sum, bucket_counters,
+            initial_count, initial_sum, 0, bucket_counters,
         )
         if registry !== nothing
             register(registry, histogram)
@@ -397,6 +398,12 @@ Add the observed value `v` to the histogram.
 This increases the sum and count of the histogram with `v` and `1`, respectively, and
 increments the counter for all buckets containing `v`.
 
+Negative observations are accepted. Prometheus text output includes their sum, but
+OpenMetrics output omits the sum after the first negative observation, or whenever
+the histogram has negative bucket thresholds. OpenMetrics requires sums to behave
+as counters. When the sum is omitted, OpenMetrics also omits `_count`; the count
+remains available from the `+Inf` bucket. Prometheus text still exposes `_count`.
+
 Throw a `Prometheus.ArgumentError`, leaving the histogram unchanged, if `v` is `NaN` or if
 adding `v` would make the sum `NaN` (observing `-Inf` after `Inf`, or vice versa).
 """
@@ -417,8 +424,14 @@ end
 function collect!(metrics::Vector, histogram::Histogram)
     label_names = LabelNames(("le",))
     samples = Vector{Sample}(undef, 2 + length(histogram.buckets))
-    samples[1] = Sample("_count", nothing, nothing, @atomic(histogram._count))
-    samples[2] = Sample("_sum", nothing, nothing, @atomic(histogram._sum))
+    count = @atomic histogram._count
+    # Read the sum before checking negative observations: an update that could
+    # decrease this snapshot must already have published its negative observation.
+    sum = @atomic histogram._sum
+    openmetrics_sum = histogram.buckets[1] >= 0 && (@atomic histogram._negative_observations) == 0
+    # OpenMetrics permits a histogram _count sample if and only if _sum is present.
+    samples[1] = Sample("_count", nothing, nothing, count; openmetrics = openmetrics_sum)
+    samples[2] = Sample("_sum", nothing, nothing, sum; openmetrics = openmetrics_sum)
     for i in 1:length(histogram.buckets)
         sample = Sample(
             "_bucket", label_names,
@@ -443,6 +456,7 @@ mutable struct Summary <: Collector
     const help::String
     @atomic _count::Int
     @atomic _sum::Float64
+    @atomic _negative_observations::Int
 
     function Summary(
             metric_name::String, help::String;
@@ -450,7 +464,7 @@ mutable struct Summary <: Collector
         )
         initial_count = 0
         initial_sum = 0.0
-        summary = new(verify_metric_name(metric_name), help, initial_count, initial_sum)
+        summary = new(verify_metric_name(metric_name), help, initial_count, initial_sum, 0)
         if registry !== nothing
             register(registry, summary)
         end
@@ -491,6 +505,10 @@ metric_names(::Type{Summary}, name::String) = (name * "_count", name * "_sum", n
 Add the observed value `v` to the summary.
 This increases the sum and count of the summary with `v` and `1`, respectively.
 
+Negative observations are accepted. Prometheus text output includes their sum, but
+OpenMetrics output omits the sum after the first negative observation because it can
+no longer behave as a counter. The count is still exposed.
+
 Throw a `Prometheus.ArgumentError`, leaving the summary unchanged, if `v` is `NaN` or if
 adding `v` would make the sum `NaN` (observing `-Inf` after `Inf`, or vice versa).
 """
@@ -503,12 +521,21 @@ function observe(summary::Summary, v::Real)
 end
 
 # Add `v` to the `_sum` field with a compare-and-swap loop so that an observation that would
-# turn the sum into `NaN` (`Inf + -Inf`) can be rejected before anything is modified.
+# turn the sum into `NaN` (`Inf + -Inf`) can be rejected without changing the sum, count,
+# or buckets.
 function add_to_sum!(collector::Union{Histogram, Summary}, v::Float64)
+    # Publish negative observations before modifying the sum, so concurrent scrapes
+    # cannot expose a decreasing sum as an OpenMetrics counter. Count both accepted
+    # and pending observations, rolling back the pending count if an update is rejected.
+    # The NaN check below is the only way out of the loop other than success, so the
+    # rollback happens right before the throw.
+    negative = v < 0
+    negative && (@atomic collector._negative_observations += 1)
     old = @atomic collector._sum
     while true
         new = old + v
         if isnan(new)
+            negative && (@atomic collector._negative_observations -= 1)
             throw(ArgumentError("invalid value $v for observation: the sum would become NaN"))
         end
         old, success = @atomicreplace collector._sum old => new
@@ -518,11 +545,13 @@ function add_to_sum!(collector::Union{Histogram, Summary}, v::Float64)
 end
 
 function collect!(metrics::Vector, summary::Summary)
+    sum = @atomic summary._sum
+    openmetrics_sum = (@atomic summary._negative_observations) == 0
     metric = Metric(
         "summary", summary.metric_name, summary.help,
         [
             Sample("_count", nothing, nothing, @atomic(summary._count)),
-            Sample("_sum", nothing, nothing, @atomic(summary._sum)),
+            Sample("_sum", nothing, nothing, sum; openmetrics = openmetrics_sum),
         ]
     )
     push!(metrics, metric)
@@ -954,7 +983,7 @@ function collect!(metrics::Vector, family::Family{C}) where {C}
             # Unwrap and rewrap samples with the labels
             child_samples = child_metric.samples
             if child_samples isa Sample
-                push!(samples, Sample(child_samples.suffix, label_names, label_values, child_samples.value))
+                push!(samples, Sample(child_samples.suffix, label_names, label_values, child_samples.value; openmetrics = child_samples.openmetrics))
             else
                 @assert(child_samples isa Vector{Sample})
                 for child_sample in child_samples
@@ -968,13 +997,13 @@ function collect!(metrics::Vector, family::Family{C}) where {C}
                         # TODO: Bypass constructor verifications
                         merged_names = LabelNames((label_names.label_names..., child_sample.label_names.label_names...))
                         merged_values = LabelValues((label_values.label_values..., child_sample.label_values.label_values...))
-                        push!(samples, Sample(child_sample.suffix, merged_names, merged_values, child_sample.value))
+                        push!(samples, Sample(child_sample.suffix, merged_names, merged_values, child_sample.value; openmetrics = child_sample.openmetrics))
                     else
                         @assert(
                             (child_sample.label_names === nothing) ===
                                 (child_sample.label_values === nothing)
                         )
-                        push!(samples, Sample(child_sample.suffix, label_names, label_values, child_sample.value))
+                        push!(samples, Sample(child_sample.suffix, label_names, label_values, child_sample.value; openmetrics = child_sample.openmetrics))
                     end
                 end
             end
@@ -1024,14 +1053,16 @@ struct Sample
     label_names::Union{LabelNames, Nothing}
     label_values::Union{LabelValues, Nothing}
     value::Float64
+    openmetrics::Bool # Whether the sample can be emitted in OpenMetrics.
     function Sample(
             suffix::Union{String, Nothing},
             label_names::Union{Nothing, LabelNames{N}},
             label_values::Union{Nothing, LabelValues{N}},
-            value::Real,
+            value::Real;
+            openmetrics::Bool = true,
         ) where {N}
         @assert((label_names === nothing) === (label_values === nothing))
-        return new(suffix, label_names, label_values, value)
+        return new(suffix, label_names, label_values, value, openmetrics)
     end
 end
 
@@ -1093,6 +1124,7 @@ function expose_metric(io::IO, metric::Metric, format::MetricFormat = PROM_TEXT_
     println(io, "# TYPE ", header_name, " ", metric.type)
     samples = metric.samples
     if samples isa Sample
+        format isa OpenMetrics && !samples.openmetrics && return
         # Single sample, no labels
         @assert(samples.label_names === nothing)
         @assert(samples.label_values === nothing)
@@ -1105,6 +1137,7 @@ function expose_metric(io::IO, metric::Metric, format::MetricFormat = PROM_TEXT_
         # Multiple samples, might have labels
         @assert(samples isa Vector{Sample})
         for sample in samples
+            format isa OpenMetrics && !sample.openmetrics && continue
             # Print metric name (with `_total` for OpenMetrics counters)
             print(io, sample_name)
             # Print potential suffix

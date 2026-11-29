@@ -207,11 +207,13 @@ end
         c = C("metric", "help"; registry = r)
         Prometheus.observe(c, a)
         before = sprint(Prometheus.expose, r)
+        before_om = sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r)
         @test_throws(
             Prometheus.ArgumentError("invalid value $b for observation: the sum would become NaN"),
             Prometheus.observe(c, b),
         )
         @test sprint(Prometheus.expose, r) == before
+        @test sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r) == before_om
         @test c._count == 1
         @test c._sum == a
         Prometheus.observe(c, a)
@@ -223,6 +225,109 @@ end
         g = Prometheus.Gauge("gauge", "help"; registry = nothing)
         update(g, NaN)
         @test isnan(g.value)
+    end
+end
+
+@testset "OpenMetrics sums with signed observations" begin
+    for C in (Prometheus.Histogram, Prometheus.Summary), family in (false, true)
+        r = Prometheus.CollectorRegistry()
+        c = if family
+            f = Prometheus.Family{C}("signed", "help", (:route,); registry = r)
+            Prometheus.observe(f[("positive",)], 5.0)
+            f[("signed",)]
+        else
+            C("signed", "help"; registry = r)
+        end
+        suffix = family ? "{route=\"signed\"}" : ""
+        sum_line = "signed_sum" * suffix
+        count_line = "signed_count" * suffix
+        om_request = HTTP.Request("GET", "/metrics", ["Accept" => "application/openmetrics-text"])
+        om() = String(Prometheus.expose(om_request, r; compress = false).body)
+        pt() = sprint(Prometheus.expose, r)
+        Prometheus.observe(c, 5.0)
+        @test occursin(sum_line * " 5\n", om())
+        Prometheus.observe(c, -1.0)
+        @test occursin(sum_line * " 4\n", pt())
+        @test !occursin(sum_line * " ", om())
+        @test occursin(count_line * " 2\n", om()) == (C === Prometheus.Summary)
+        # Once a sum has decreased, it must stay absent from OpenMetrics even
+        # after positive observations bring the total back up.
+        Prometheus.observe(c, 2.0)
+        @test occursin(sum_line * " 6\n", pt())
+        @test !occursin(sum_line * " ", om())
+        Prometheus.observe(c, -10.0)
+        @test occursin(sum_line * " -4\n", pt())
+        @test !occursin(sum_line * " ", om())
+        @test occursin(count_line * " 4\n", om()) == (C === Prometheus.Summary)
+        @test endswith(om(), "# EOF\n")
+        if C === Prometheus.Histogram
+            labels = family ? "route=\"signed\"," : ""
+            @test occursin("signed_bucket{" * labels * "le=\"+Inf\"} 4\n", om())
+        end
+        if family
+            @test occursin("signed_sum{route=\"positive\"} 5\n", om())
+        end
+    end
+    # A negative threshold prohibits the histogram sum even before any negative
+    # observation, and even when the configured bucket has never been populated.
+    for family in (false, true)
+        r = Prometheus.CollectorRegistry()
+        c = if family
+            f = Prometheus.Family{Prometheus.Histogram}("signed", "help", (:route,); buckets = [-1.0, 1.0], registry = r)
+            f[("/",)]
+        else
+            Prometheus.Histogram("signed", "help"; buckets = [-1.0, 1.0], registry = r)
+        end
+        for v in (nothing, 0.5, -0.5)
+            v === nothing || Prometheus.observe(c, v)
+            om = sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r)
+            @test !occursin("signed_sum", om)
+            @test !occursin("signed_count", om)
+            @test occursin("le=\"-1.0\"", om)
+            @test occursin("signed_sum", sprint(Prometheus.expose, r))
+        end
+    end
+end
+
+@testset "Concurrent signed sum updates" begin
+    for C in (Prometheus.Histogram, Prometheus.Summary)
+        r = Prometheus.CollectorRegistry()
+        c = C("signed", "help"; registry = r)
+        @sync for i in 1:8
+            Threads.@spawn for _ in 1:500
+                Prometheus.observe(c, isodd(i) ? 1.0 : -1.0)
+            end
+        end
+        @test c._count == 4000
+        @test c._sum == 0.0
+        @test !occursin("signed_sum", sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r))
+        # Racing infinities: exactly one sign wins and the other is rejected. Only
+        # accepted negative observations may permanently hide the sum. Rejected -Inf
+        # observations must leave the +Inf sum (and histogram count) exposed.
+        for _ in 1:25
+            r = Prometheus.CollectorRegistry()
+            c = C("signed", "help"; registry = r)
+            gate = Base.Event()
+            tasks = [
+                Threads.@spawn begin
+                        wait(gate)
+                        try
+                            Prometheus.observe(c, v)
+                            true
+                    catch e
+                            e isa Prometheus.ArgumentError || rethrow()
+                            false
+                    end
+                    end for v in repeat([Inf, -Inf], 8)
+            ]
+            notify(gate)
+            @test count(fetch, tasks) == 8
+            @test c._count == 8
+            @test isinf(c._sum)
+            om = sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r)
+            @test occursin("signed_sum", om) == (c._sum == Inf)
+            @test occursin("signed_count", om) == (C === Prometheus.Summary || c._sum == Inf)
+        end
     end
 end
 
