@@ -23,6 +23,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    user metric named `julia_gc_alloc` alongside the built-in `GCCollector`, was previously
    accepted. Rename one of the colliding metrics if this affects you.
 ### Fixed
+ - Serialize first-use `ProcessCollector` initialization so concurrent scrapes share a
+   fully initialized set of process parameters.
  - Require strictly increasing histogram bucket boundaries and reject `NaN`, preventing
    duplicate bucket samples (including equivalent `-0.0` and `0.0` boundaries). Invalid
    buckets for histogram families are now reported when the family is constructed instead

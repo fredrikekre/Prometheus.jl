@@ -6,6 +6,7 @@
 
 mutable struct ProcessCollector <: Collector
     const pid::Function
+    const lock::ReentrantLock
     @atomic initialized::Ptr{Nothing}
     @atomic system_boot_time::Int
     @atomic clock_ticks_per_second::Int
@@ -14,7 +15,7 @@ mutable struct ProcessCollector <: Collector
             pid::Function = () -> "self";
             registry::Union{CollectorRegistry, Nothing} = DEFAULT_REGISTRY,
         )
-        procc = new(pid, C_NULL, 0, 0, 0)
+        procc = new(pid, ReentrantLock(), C_NULL, 0, 0, 0)
         if registry !== nothing
             register(registry, procc)
         end
@@ -31,46 +32,52 @@ end
 # holds even if the collector was initialized in the process that output the serialized
 # file. This would not be hold for e.g. a initialized::Bool field.
 function initialize_process_collector(procc::ProcessCollector)
-    if procc.initialized !== C_NULL
+    if (@atomic :acquire procc.initialized) !== C_NULL
         return
     end
-    system_boot_time = 0
-    try
-        proc_stat = read("/proc/stat", String)
-        m = match(r"^btime\s+(\d+)"m, proc_stat)::RegexMatch
-        system_boot_time = parse(Int, m.captures[1]::AbstractString)
-    catch e
-        @debug "ProcessCollector: /proc is not available or not readable, disabling." e
-    end
-    # Fetch clock ticks per second
-    clock_ticks_per_second = 0
-    try
-        cmd = pipeline(`getconf CLK_TCK`, stderr = devnull)
-        str = read(cmd, String)
-        clock_ticks_per_second = parse(Int, strip(str))
-    catch e
-        if system_boot_time > 0
-            @debug "ProcessCollector: /proc is available but could not read " *
-                "CLK_TCK from getconf, partially disabling." e
+    @lock procc.lock begin
+        # Another task may have completed initialization while we waited for the lock.
+        if (@atomic :acquire procc.initialized) !== C_NULL
+            return
         end
-    end
-    # Fetch pagesize
-    pagesize = 0
-    try
-        cmd = pipeline(`getconf PAGESIZE`, stderr = devnull)
-        str = read(cmd, String)
-        pagesize = parse(Int, strip(str))
-    catch e
-        if system_boot_time > 0
-            @debug "ProcessCollector: /proc is available but could not read " *
-                "PAGESIZE from getconf, partially disabling." e
+        system_boot_time = 0
+        try
+            proc_stat = read("/proc/stat", String)
+            m = match(r"^btime\s+(\d+)"m, proc_stat)::RegexMatch
+            system_boot_time = parse(Int, m.captures[1]::AbstractString)
+        catch e
+            @debug "ProcessCollector: /proc is not available or not readable, disabling." e
         end
+        # Fetch clock ticks per second
+        clock_ticks_per_second = 0
+        try
+            cmd = pipeline(`getconf CLK_TCK`, stderr = devnull)
+            str = read(cmd, String)
+            clock_ticks_per_second = parse(Int, strip(str))
+        catch e
+            if system_boot_time > 0
+                @debug "ProcessCollector: /proc is available but could not read " *
+                    "CLK_TCK from getconf, partially disabling." e
+            end
+        end
+        # Fetch pagesize
+        pagesize = 0
+        try
+            cmd = pipeline(`getconf PAGESIZE`, stderr = devnull)
+            str = read(cmd, String)
+            pagesize = parse(Int, strip(str))
+        catch e
+            if system_boot_time > 0
+                @debug "ProcessCollector: /proc is available but could not read " *
+                    "PAGESIZE from getconf, partially disabling." e
+            end
+        end
+        # Set the values and return
+        @atomic procc.system_boot_time = system_boot_time
+        @atomic procc.clock_ticks_per_second = clock_ticks_per_second
+        @atomic procc.pagesize = pagesize
+        @atomic :release procc.initialized = Ptr{Nothing}(0xdeadbeef % UInt)
     end
-    # Set the values and return
-    @atomic procc.system_boot_time = system_boot_time
-    @atomic procc.clock_ticks_per_second = clock_ticks_per_second
-    @atomic procc.pagesize = pagesize
-    @atomic procc.initialized = Ptr{Nothing}(0xdeadbeef % UInt)
     return
 end
 

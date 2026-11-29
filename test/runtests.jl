@@ -956,6 +956,75 @@ end
     )
 end
 
+@testset "Concurrent ProcessCollector initialization" begin
+    c = Prometheus.ProcessCollector(; registry = nothing)
+    started = Channel{Nothing}(16)
+    tasks = Task[]
+    lock(c.lock) do
+        for _ in 1:16
+            push!(
+                tasks, Threads.@spawn begin
+                    put!(started, nothing)
+                    Prometheus.initialize_process_collector(c)
+                    (
+                        @atomic(c.initialized), @atomic(c.system_boot_time),
+                        @atomic(c.clock_ticks_per_second), @atomic(c.pagesize),
+                    )
+                end
+            )
+        end
+        for _ in 1:16
+            take!(started)
+        end
+        @test (@atomic c.initialized) === C_NULL
+        @test all(t -> !istaskdone(t), tasks)
+    end
+    results = fetch.(tasks)
+    @test results[1][1] !== C_NULL
+    @test all(==(results[1]), results)
+    # The initialized fast path must not acquire the lock again.
+    task = lock(c.lock) do
+        t = Threads.@spawn Prometheus.initialize_process_collector(c)
+        @test timedwait(() -> istaskdone(t), 10) == :ok
+        t
+    end
+    fetch(task)
+end
+
+@testset "Cached ProcessCollector initialization" begin
+    mktempdir() do dir
+        src = joinpath(dir, "ProcessCollectorCache", "src")
+        mkpath(src)
+        # Isolate the collector source from HTTP's precompile workloads. Initialize a
+        # collector while generating a cache, then verify it initializes again on load.
+        write(
+            joinpath(src, "ProcessCollectorCache.jl"), """
+            module ProcessCollectorCache
+                abstract type Collector end
+                struct CollectorRegistry end
+                include($(repr(joinpath(@__DIR__, "..", "src", "process_collector.jl"))))
+                const COLLECTOR = ProcessCollector(; registry = nothing)
+                initialize_process_collector(COLLECTOR)
+                @assert (@atomic COLLECTOR.initialized) !== C_NULL
+                @atomic COLLECTOR.system_boot_time = -1
+            end
+            """,
+        )
+        script = """
+        pushfirst!(LOAD_PATH, $(repr(dir)))
+        using ProcessCollectorCache
+        c = ProcessCollectorCache.COLLECTOR
+        @assert (@atomic c.initialized) === C_NULL
+        @assert (@atomic c.system_boot_time) == -1
+        ProcessCollectorCache.initialize_process_collector(c)
+        @assert (@atomic c.initialized) !== C_NULL
+        @assert (@atomic c.system_boot_time) >= 0
+        """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --compiled-modules=yes --project=@stdlib -e $script`
+        @test success(addenv(cmd, "JULIA_DEPOT_PATH" => joinpath(dir, "depot")))
+    end
+end
+
 @testset "Prometheus.ProcessCollector" begin
     r = Prometheus.CollectorRegistry()
     c = Prometheus.ProcessCollector(; registry = r)
