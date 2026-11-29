@@ -48,28 +48,16 @@ function initialize_process_collector(procc::ProcessCollector)
         catch e
             @debug "ProcessCollector: /proc is not available or not readable, disabling." e
         end
-        # Fetch clock ticks per second
-        clock_ticks_per_second = 0
-        try
-            cmd = pipeline(`getconf CLK_TCK`, stderr = devnull)
-            str = read(cmd, String)
-            clock_ticks_per_second = parse(Int, strip(str))
-        catch e
-            if system_boot_time > 0
-                @debug "ProcessCollector: /proc is available but could not read " *
-                    "CLK_TCK from getconf, partially disabling." e
+        # Julia queries the host clock-tick rate at startup. Its runtime page-size
+        # helper is also available on Julia 1.10, before Sys.PAGESIZE was introduced.
+        clock_ticks_per_second = max(0, Int(Sys.SC_CLK_TCK))
+        pagesize = Sys.isunix() ? max(0, Int(ccall(:jl_getpagesize, Clong, ()))) : 0
+        if system_boot_time > 0
+            if clock_ticks_per_second == 0
+                @debug "ProcessCollector: could not determine the clock-tick rate, partially disabling."
             end
-        end
-        # Fetch pagesize
-        pagesize = 0
-        try
-            cmd = pipeline(`getconf PAGESIZE`, stderr = devnull)
-            str = read(cmd, String)
-            pagesize = parse(Int, strip(str))
-        catch e
-            if system_boot_time > 0
-                @debug "ProcessCollector: /proc is available but could not read " *
-                    "PAGESIZE from getconf, partially disabling." e
+            if pagesize == 0
+                @debug "ProcessCollector: could not determine the page size, partially disabling."
             end
         end
         # Set the values and return

@@ -1025,6 +1025,28 @@ end
     end
 end
 
+@testset "ProcessCollector without external commands" begin
+    c = Prometheus.ProcessCollector(; registry = nothing)
+    metrics = withenv("PATH" => "") do
+        Prometheus.collect(c)
+    end
+    @test c.clock_ticks_per_second == max(0, Int(Sys.SC_CLK_TCK))
+    if Sys.isunix()
+        @test c.clock_ticks_per_second > 0
+        @test c.pagesize == ccall(:jl_getpagesize, Clong, ()) > 0
+    else
+        @test c.pagesize == 0
+    end
+    if c.system_boot_time > 0
+        names = [m.metric_name for m in metrics]
+        @test "process_cpu_seconds_total" in names
+        @test "process_start_time_seconds" in names
+        @test "process_resident_memory_bytes" in names
+    else
+        @test isempty(metrics)
+    end
+end
+
 @testset "Prometheus.ProcessCollector" begin
     r = Prometheus.CollectorRegistry()
     c = Prometheus.ProcessCollector(; registry = r)
