@@ -11,6 +11,8 @@ jobs:
   test:
     name: Julia ${{ matrix.version }} - ${{ matrix.os }} - HTTP ${{ matrix.http }} - ${{ github.event_name }}
     runs-on: ${{ matrix.os }}
+    env:
+      JULIA_NUM_THREADS: '4' # Exercise concurrent observation and collection tests.
     strategy:
       matrix:
         version:

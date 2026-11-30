@@ -339,10 +339,12 @@ mutable struct Histogram <: Collector
     const metric_name::String
     const help::String
     const buckets::Vector{Float64}
-    @atomic _count::Int
-    @atomic _sum::Float64
-    @atomic _negative_observations::Int
-    const bucket_counters::Vector{Threads.Atomic{Int}}
+    # The fields below are protected by `lock`.
+    const lock::ReentrantLock
+    _count::Int
+    _sum::Float64
+    _negative_observations::Int
+    const bucket_counters::Vector{Int}
 
     function Histogram(
             metric_name::String, help::String; buckets::Vector{Float64} = DEFAULT_BUCKETS,
@@ -357,9 +359,9 @@ mutable struct Histogram <: Collector
         length(buckets) < 2 && throw(ArgumentError("must have at least two buckets"))
         initial_sum = 0.0
         initial_count = 0
-        bucket_counters = [Threads.Atomic{Int}(0) for _ in 1:length(buckets)]
+        bucket_counters = zeros(Int, length(buckets))
         histogram = new(
-            verify_metric_name(metric_name), help, buckets,
+            verify_metric_name(metric_name), help, buckets, ReentrantLock(),
             initial_count, initial_sum, 0, bucket_counters,
         )
         if registry !== nothing
@@ -422,30 +424,31 @@ infinite.
 function observe(histogram::Histogram, v::Real)
     v = convert(Float64, v)
     isfinite(v) || throw(ArgumentError("invalid value $v for observation: must be finite"))
-    # Publish negative observations before modifying the sum, so concurrent scrapes
-    # cannot expose a decreasing sum as an OpenMetrics counter. Observations are finite,
-    # so the sum cannot become NaN: once it overflows to ±Inf, finite values leave it
-    # unchanged.
-    v < 0 && (@atomic histogram._negative_observations += 1)
-    @atomic histogram._sum += v
-    @atomic histogram._count += 1
-    for (bucket, bucket_counter) in zip(histogram.buckets, histogram.bucket_counters)
-        # TODO: Iterate in reverse and break early
-        if v <= bucket
-            Threads.atomic_add!(bucket_counter, 1)
+    @lock histogram.lock begin
+        v < 0 && (histogram._negative_observations += 1)
+        histogram._sum += v
+        histogram._count += 1
+        for i in eachindex(histogram.buckets, histogram.bucket_counters)
+            # TODO: Iterate in reverse and break early
+            if v <= histogram.buckets[i]
+                histogram.bucket_counters[i] += 1
+            end
         end
     end
     return nothing
 end
 
 function collect!(metrics::Vector, histogram::Histogram)
+    bucket_counts = Vector{Int}(undef, length(histogram.bucket_counters))
+    count, sum, negative_observations = @lock histogram.lock begin
+        # Copy the complete state while observers are excluded. Allocate and
+        # construct samples outside the lock to keep the critical section short.
+        copyto!(bucket_counts, histogram.bucket_counters)
+        (histogram._count, histogram._sum, histogram._negative_observations)
+    end
     label_names = LabelNames(("le",))
     samples = Vector{Sample}(undef, 2 + length(histogram.buckets))
-    count = @atomic histogram._count
-    # Read the sum before checking negative observations: an update that could
-    # decrease this snapshot must already have published its negative observation.
-    sum = @atomic histogram._sum
-    openmetrics_sum = histogram.buckets[1] >= 0 && (@atomic histogram._negative_observations) == 0
+    openmetrics_sum = histogram.buckets[1] >= 0 && negative_observations == 0
     # OpenMetrics permits a histogram _count sample if and only if _sum is present.
     samples[1] = Sample("_count", nothing, nothing, count; openmetrics = openmetrics_sum)
     samples[2] = Sample("_sum", nothing, nothing, sum; openmetrics = openmetrics_sum)
@@ -453,7 +456,7 @@ function collect!(metrics::Vector, histogram::Histogram)
         sample = Sample(
             "_bucket", label_names,
             LabelValues((format_bucket_boundary(histogram.buckets[i]),)),
-            histogram.bucket_counters[i][],
+            bucket_counts[i],
         )
         samples[2 + i] = sample
     end
@@ -471,9 +474,11 @@ end
 mutable struct Summary <: Collector
     const metric_name::String
     const help::String
-    @atomic _count::Int
-    @atomic _sum::Float64
-    @atomic _negative_observations::Int
+    # The fields below are protected by `lock`.
+    const lock::ReentrantLock
+    _count::Int
+    _sum::Float64
+    _negative_observations::Int
 
     function Summary(
             metric_name::String, help::String;
@@ -481,7 +486,7 @@ mutable struct Summary <: Collector
         )
         initial_count = 0
         initial_sum = 0.0
-        summary = new(verify_metric_name(metric_name), help, initial_count, initial_sum, 0)
+        summary = new(verify_metric_name(metric_name), help, ReentrantLock(), initial_count, initial_sum, 0)
         if registry !== nothing
             register(registry, summary)
         end
@@ -532,20 +537,23 @@ infinite.
 function observe(summary::Summary, v::Real)
     v = convert(Float64, v)
     isfinite(v) || throw(ArgumentError("invalid value $v for observation: must be finite"))
-    # See observe(::Histogram, ::Real) for the ordering.
-    v < 0 && (@atomic summary._negative_observations += 1)
-    @atomic summary._sum += v
-    @atomic summary._count += 1
+    @lock summary.lock begin
+        v < 0 && (summary._negative_observations += 1)
+        summary._sum += v
+        summary._count += 1
+    end
     return nothing
 end
 
 function collect!(metrics::Vector, summary::Summary)
-    sum = @atomic summary._sum
-    openmetrics_sum = (@atomic summary._negative_observations) == 0
+    count, sum, negative_observations = @lock summary.lock begin
+        (summary._count, summary._sum, summary._negative_observations)
+    end
+    openmetrics_sum = negative_observations == 0
     metric = Metric(
         "summary", summary.metric_name, summary.help,
         [
-            Sample("_count", nothing, nothing, @atomic(summary._count)),
+            Sample("_count", nothing, nothing, count),
             Sample("_sum", nothing, nothing, sum; openmetrics = openmetrics_sum),
         ]
     )

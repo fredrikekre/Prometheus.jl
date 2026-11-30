@@ -42,6 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    including counters in families and the built-in GC and process collectors. ([#41])
  - Reserve generated `_count`, `_sum`, and `_bucket` metric names when registering
    histogram and summary families, and reserve `_bucket` for standalone histograms. ([#41])
+ - Collect a consistent histogram snapshot while observations are recorded concurrently,
+   keeping bucket counts cumulative and the `+Inf` bucket equal to `_count`. ([#42])
 
 ## [v1.7.0] - 2026-11-28
 ### Added
@@ -199,3 +201,4 @@ See [README.md](README.md) for details and documentation.
 [#38]: https://github.com/fredrikekre/Prometheus.jl/issues/38
 [#39]: https://github.com/fredrikekre/Prometheus.jl/issues/39
 [#41]: https://github.com/fredrikekre/Prometheus.jl/issues/41
+[#42]: https://github.com/fredrikekre/Prometheus.jl/issues/42

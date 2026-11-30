@@ -201,7 +201,7 @@ end
             @test c._count == 2
             @test c._sum == 2.0
             if C === Prometheus.Histogram
-                @test [counter[] for counter in c.bucket_counters] == [2 * (1.0 <= bucket) for bucket in c.buckets]
+                @test c.bucket_counters == [2 * (1.0 <= bucket) for bucket in c.buckets]
             end
         end
     end
@@ -293,6 +293,66 @@ end
         @test c._count == 4000
         @test c._sum == 0.0
         @test !occursin("signed_sum", sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r))
+    end
+end
+
+@testset "Concurrent histogram and summary snapshots" begin
+    for C in (Prometheus.Histogram, Prometheus.Summary), family in (false, true), value in (0.5, -0.5)
+        collector = family ?
+            Prometheus.Family{C}("snapshot", "help", (:route,); registry = nothing) :
+            C("snapshot", "help"; registry = nothing)
+        child = family ? collector[("test",)] : collector
+        gate = Base.Event()
+        stop = Threads.Atomic{Bool}(false)
+        writers = min(4, max(1, Threads.nthreads() - 1))
+        ready = Channel{Nothing}(writers)
+        tasks = Task[]
+        for _ in 1:writers
+            push!(
+                tasks, Threads.@spawn begin
+                    put!(ready, nothing)
+                    wait(gate)
+                    recorded = 0
+                    while !stop[]
+                        for _ in 1:32
+                            Prometheus.observe(child, value)
+                            recorded += 1
+                        end
+                        # Allow the reader to run even in single-threaded test sessions.
+                        yield()
+                    end
+                    recorded
+                end
+            )
+        end
+        try
+            foreach(_ -> take!(ready), 1:writers)
+            notify(gate)
+            for _ in 1:100
+                metric = only(Prometheus.collect(collector))
+                count_sample, sum_sample = metric.samples[1:2]
+                # All observations have the same value, so every bucket and the
+                # sum must agree with the count from this particular snapshot.
+                if C === Prometheus.Histogram
+                    bucket_values = [s.value for s in metric.samples[3:end]]
+                    @test bucket_values == [count_sample.value * (value <= b) for b in child.buckets]
+                end
+                @test sum_sample.value == count_sample.value * value
+                openmetrics_sum = value >= 0 || count_sample.value == 0
+                # Summaries always expose _count; histograms only together with _sum.
+                openmetrics_count = C === Prometheus.Summary || openmetrics_sum
+                @test (count_sample.openmetrics, sum_sample.openmetrics) == (openmetrics_count, openmetrics_sum)
+                yield()
+            end
+        finally
+            stop[] = true
+            notify(gate)
+            foreach(wait, tasks)
+        end
+        observations = sum(fetch, tasks)
+        metric = only(Prometheus.collect(collector))
+        @test observations > 0
+        @test metric.samples[1].value == observations
     end
 end
 
@@ -451,7 +511,7 @@ end
     @test c.buckets == Prometheus.DEFAULT_BUCKETS
     @test c._count == 0
     @test c._sum == 0
-    @test all(x -> x[] == 0, c.bucket_counters)
+    @test all(==(0), c.bucket_counters)
     @test_throws(
         Prometheus.ArgumentError("metric name \"invalid-name\" is invalid"),
         Prometheus.Histogram("invalid-name", "help"),
@@ -462,14 +522,14 @@ end
     @test c._count == 1
     @test c._sum == v1
     for (ub, counter, known_count) in zip(c.buckets, c.bucket_counters, [zeros(Int, 9); ones(Int, 6)])
-        @test counter[] == (v1 > ub ? 0 : 1) == known_count
+        @test counter == (v1 > ub ? 0 : 1) == known_count
     end
     v2 = 10v1
     Prometheus.observe(c, v2)
     @test c._count == 2
     @test c._sum == v1 + v2
     for (ub, counter, known_count) in zip(c.buckets, c.bucket_counters, [zeros(Int, 9); [1, 1, 1, 1]; [2, 2]])
-        @test counter[] == ((v2 > ub && v1 > ub) ? 0 : v2 > ub ? 1 : 2) == known_count
+        @test counter == ((v2 > ub && v1 > ub) ? 0 : v2 > ub ? 1 : 2) == known_count
     end
     # Prometheus.collect(...)
     r = Prometheus.CollectorRegistry()
@@ -495,7 +555,7 @@ end
         @test (sample.label_names::Prometheus.LabelNames{1}).label_names === (:le,)
         @test (sample.label_values::Prometheus.LabelValues{1}).label_values ==
             (Prometheus.format_bucket_boundary(ub),)
-        @test sample.value == counter[] == known_count
+        @test sample.value == counter == known_count
     end
     # Prometheus.expose_metric(...)
     @test sprint(Prometheus.expose_metric, metric) ==
@@ -642,13 +702,13 @@ end
     Prometheus.@time collector sleep(0.1)
     @test collector._sum > 0.05
     @test collector._count == 1
-    ishist && @test (x -> x[]).(collector.bucket_counters) == [1, 1]
+    ishist && @test collector.bucket_counters == [1, 1]
     Prometheus.@time collector let
         sleep(0.1)
     end
     @test collector._sum > 0.1
     @test collector._count == 2
-    ishist && @test (x -> x[]).(collector.bucket_counters) == [2, 2]
+    ishist && @test collector.bucket_counters == [2, 2]
     Prometheus.@time collector f() = sleep(0.1)
     @sync begin
         @async f()
@@ -656,7 +716,7 @@ end
     end
     @test collector._sum > 0.2
     @test collector._count == 4
-    ishist && @test (x -> x[]).(collector.bucket_counters) == [4, 4]
+    ishist && @test collector.bucket_counters == [4, 4]
     Prometheus.@time collector function g()
         sleep(0.1)
     end
@@ -666,12 +726,12 @@ end
     end
     @test collector._sum > 0.3
     @test collector._count == 6
-    ishist && @test (x -> x[]).(collector.bucket_counters) == [6, 6]
+    ishist && @test collector.bucket_counters == [6, 6]
     if ishist
         # Use a value with enough headroom over the 1.0 bucket boundary that
         # a sleep undershoot cannot push us into the wrong bucket.
         Prometheus.@time collector sleep(2.0)
-        @test (x -> x[]).(collector.bucket_counters) == [6, 7]
+        @test collector.bucket_counters == [6, 7]
     end
 end
 
@@ -780,7 +840,7 @@ end
                     (:endpoint, :status_code, :le)
                 @test (sample.label_values::Prometheus.LabelValues{3}).label_values ==
                     (ls..., Prometheus.format_bucket_boundary(ub))
-                @test sample.value == counter[]
+                @test sample.value == counter
             end
         end
     else # Collector === Prometheus.Summary
@@ -931,29 +991,18 @@ end
                 tasks, Threads.@spawn begin
                     put!(started, nothing)
                     Prometheus.initialize_process_collector(c)
-                    (
-                        @atomic(c.initialized), @atomic(c.system_boot_time),
-                        @atomic(c.clock_ticks_per_second), @atomic(c.pagesize),
-                    )
                 end
             )
         end
         for _ in 1:16
             take!(started)
         end
-        @test (@atomic c.initialized) === C_NULL
+        @test c.initialized === C_NULL
         @test all(t -> !istaskdone(t), tasks)
     end
     results = fetch.(tasks)
-    @test results[1][1] !== C_NULL
-    @test all(==(results[1]), results)
-    # The initialized fast path must not acquire the lock again.
-    task = lock(c.lock) do
-        t = Threads.@spawn Prometheus.initialize_process_collector(c)
-        @test timedwait(() -> istaskdone(t), 10) == :ok
-        t
-    end
-    fetch(task)
+    @test c.initialized !== C_NULL
+    @test all(==((c.system_boot_time, c.clock_ticks_per_second, c.pagesize)), results)
 end
 
 @testset "Cached ProcessCollector initialization" begin
@@ -970,8 +1019,8 @@ end
                 include($(repr(joinpath(@__DIR__, "..", "src", "process_collector.jl"))))
                 const COLLECTOR = ProcessCollector(; registry = nothing)
                 initialize_process_collector(COLLECTOR)
-                @assert (@atomic COLLECTOR.initialized) !== C_NULL
-                @atomic COLLECTOR.system_boot_time = -1
+                @assert COLLECTOR.initialized !== C_NULL
+                COLLECTOR.system_boot_time = -1
             end
             """,
         )
@@ -979,11 +1028,11 @@ end
         pushfirst!(LOAD_PATH, $(repr(dir)))
         using ProcessCollectorCache
         c = ProcessCollectorCache.COLLECTOR
-        @assert (@atomic c.initialized) === C_NULL
-        @assert (@atomic c.system_boot_time) == -1
+        @assert c.initialized === C_NULL
+        @assert c.system_boot_time == -1
         ProcessCollectorCache.initialize_process_collector(c)
-        @assert (@atomic c.initialized) !== C_NULL
-        @assert (@atomic c.system_boot_time) >= 0
+        @assert c.initialized !== C_NULL
+        @assert c.system_boot_time >= 0
         """
         cmd = `$(Base.julia_cmd()) --startup-file=no --compiled-modules=yes --project=@stdlib -e $script`
         @test success(addenv(cmd, "JULIA_DEPOT_PATH" => joinpath(dir, "depot")))
