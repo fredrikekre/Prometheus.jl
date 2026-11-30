@@ -19,6 +19,8 @@ end
 
 abstract type Collector end
 
+metric_names(::Type{<:Collector}, name::String) = (name,)
+
 #########
 # Utils #
 #########
@@ -125,7 +127,7 @@ mutable struct Counter <: Collector
             registry::Union{CollectorRegistry, Nothing} = DEFAULT_REGISTRY,
         )
         initial_value = 0.0
-        counter = new(verify_metric_name(metric_name), help, initial_value)
+        counter = new(verify_counter_name(metric_name), help, initial_value)
         if registry !== nothing
             register(registry, counter)
         end
@@ -153,7 +155,28 @@ Construct a Counter collector.
 Counter(::String, ::String; kwargs...)
 
 function metric_names(counter::Counter)
-    return (counter.metric_name,)
+    return metric_names(Counter, counter.metric_name)
+end
+
+# A counter name must keep a non-empty base name after OpenMetrics strips the `_total`
+# suffix, so `_total` on its own is rejected.
+function verify_counter_name(name::String)
+    verify_metric_name(name)
+    if name == "_total"
+        throw(ArgumentError("metric name \"_total\" is invalid for a counter: the name must not be empty without the \"_total\" suffix"))
+    end
+    return name
+end
+
+function counter_names(name::String)
+    base = endswith(name, "_total") ? String(chop(name; tail = length("_total"))) : name
+    return base, base * "_total"
+end
+
+function metric_names(::Type{Counter}, name::String)
+    # Reserve both OpenMetrics metadata and sample names, including the name
+    # used by Prometheus text exposition.
+    return counter_names(name)
 end
 
 """
@@ -357,9 +380,12 @@ Construct a Histogram collector.
 Histogram(::String, ::String; kwargs...)
 
 function metric_names(histogram::Histogram)
+    return metric_names(Histogram, histogram.metric_name)
+end
+
+function metric_names(::Type{Histogram}, name::String)
     return (
-        histogram.metric_name * "_count", histogram.metric_name * "_sum",
-        histogram.metric_name,
+        name * "_count", name * "_sum", name * "_bucket", name,
     )
 end
 
@@ -449,8 +475,10 @@ Construct a Summary collector.
 Summary(::String, ::String; kwargs...)
 
 function metric_names(summary::Summary)
-    return (summary.metric_name * "_count", summary.metric_name * "_sum", summary.metric_name)
+    return metric_names(Summary, summary.metric_name)
 end
+
+metric_names(::Type{Summary}, name::String) = (name * "_count", name * "_sum", name)
 
 """
     Prometheus.observe(summary::Summary, v::Real)
@@ -783,8 +811,8 @@ Prometheus.inc(Prometheus.labels(counter_family, (target="/api", status_code=200
 """
 Family{C}(::String, ::String, ::Any; kwargs...) where {C}
 
-function metric_names(family::Family)
-    return (family.metric_name,)
+function metric_names(family::Family{C}) where {C}
+    return metric_names(C, family.metric_name)
 end
 
 """
@@ -1030,10 +1058,7 @@ function expose_metric(io::IO, metric::Metric, format::MetricFormat = PROM_TEXT_
     # Spec: "The MetricFamily name of a Counter MetricFamily MUST NOT include
     # the `_total` suffix."
     header_name, sample_name = if format isa OpenMetrics && metric.type == "counter"
-        base = endswith(metric.metric_name, "_total") ?
-            chop(metric.metric_name; tail = length("_total")) :
-            metric.metric_name
-        (base, base * "_total")
+        counter_names(metric.metric_name)
     else
         (metric.metric_name, metric.metric_name)
     end

@@ -42,6 +42,79 @@ using Test: @test, @test_logs, @test_throws, @testset
     )
 end
 
+@testset "Generated metric name collisions" begin
+    for C in (Prometheus.Summary, Prometheus.Histogram)
+        suffixes = C === Prometheus.Histogram ? ("_count", "_sum", "_bucket") : ("_count", "_sum")
+        for family in (false, true), suffix in suffixes, reverse_order in (false, true)
+            r = Prometheus.CollectorRegistry()
+            collector = family ?
+                Prometheus.Family{C}("latency", "help", (:route,); registry = nothing) :
+                C("latency", "help"; registry = nothing)
+            gauge = Prometheus.Gauge("latency" * suffix, "help"; registry = nothing)
+            first, second = reverse_order ? (gauge, collector) : (collector, gauge)
+            Prometheus.register(r, first)
+            @test_throws Prometheus.ArgumentError Prometheus.register(r, second)
+            @test length(r.collectors) == 1
+            Prometheus.unregister(r, first)
+            Prometheus.register(r, second)
+            @test second in r.collectors
+        end
+    end
+end
+
+@testset "OpenMetrics counter name collisions" begin
+    for name in ("requests", "requests_total"), family in (false, true)
+        for conflict in ("requests", "requests_total"), reverse_order in (false, true)
+            r = Prometheus.CollectorRegistry()
+            counter = family ?
+                Prometheus.Family{Prometheus.Counter}(name, "help", (:route,); registry = nothing) :
+                Prometheus.Counter(name, "help"; registry = nothing)
+            gauge = Prometheus.Gauge(conflict, "help"; registry = nothing)
+            first, second = reverse_order ? (gauge, counter) : (counter, gauge)
+            Prometheus.register(r, first)
+            @test_throws Prometheus.ArgumentError Prometheus.register(r, second)
+            @test length(r.collectors) == 1
+        end
+    end
+    for reverse_order in (false, true)
+        r = Prometheus.CollectorRegistry()
+        names = reverse_order ? ("requests_total", "requests") : ("requests", "requests_total")
+        Prometheus.Counter(names[1], "help"; registry = r)
+        @test_throws Prometheus.ArgumentError Prometheus.Counter(names[2], "help"; registry = r)
+    end
+    for (C, name) in ((Prometheus.GCCollector, "julia_gc_alloc"), (Prometheus.ProcessCollector, "process_cpu_seconds"))
+        for reverse_order in (false, true)
+            r = Prometheus.CollectorRegistry()
+            collector = C(; registry = nothing)
+            gauge = Prometheus.Gauge(name, "help"; registry = nothing)
+            first, second = reverse_order ? (gauge, collector) : (collector, gauge)
+            Prometheus.register(r, first)
+            @test_throws Prometheus.ArgumentError Prometheus.register(r, second)
+        end
+    end
+    # Gauge names do not undergo counter normalization.
+    r = Prometheus.CollectorRegistry()
+    Prometheus.Gauge("requests", "help"; registry = r)
+    Prometheus.Gauge("requests_total", "help"; registry = r)
+    @test length(r.collectors) == 2
+end
+
+@testset "Counter name \"_total\"" begin
+    err = Prometheus.ArgumentError(
+        "metric name \"_total\" is invalid for a counter: the name must not be empty without the \"_total\" suffix",
+    )
+    r = Prometheus.CollectorRegistry()
+    @test_throws err Prometheus.Counter("_total", "help"; registry = r)
+    @test_throws err Prometheus.Family{Prometheus.Counter}("_total", "help", (:route,); registry = r)
+    @test isempty(r.collectors)
+    # Names that keep a non-empty base, and non-counters, are still accepted.
+    for name in ("x_total", "__total", ":_total")
+        c = Prometheus.Counter(name, "help"; registry = r)
+        @test c in r.collectors
+    end
+    @test Prometheus.Gauge("_total", "help"; registry = r) in r.collectors
+end
+
 @testset "Family label validation" begin
     for names in ((:route, :route), ("route", "route"))
         @test_throws Prometheus.ArgumentError("label names must be unique") Prometheus.LabelNames(names)

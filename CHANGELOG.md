@@ -6,6 +6,12 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Changed
+ - Registering collectors whose names collide after OpenMetrics `_total` normalization now
+   throws an `ArgumentError`, even though such combinations produce valid Prometheus text
+   format output. For example, `Counter("foo")` together with `Gauge("foo_total")`, or a
+   user metric named `julia_gc_alloc` alongside the built-in `GCCollector`, was previously
+   accepted. Rename one of the colliding metrics if this affects you.
 ### Fixed
  - Require strictly increasing histogram bucket boundaries and reject `NaN`, preventing
    duplicate bucket samples (including equivalent `-0.0` and `0.0` boundaries). Invalid
@@ -13,6 +19,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    of on the first call to `labels`.
  - Reject duplicate family label names and the reserved `le` label on histogram families
    during construction, before they can produce invalid samples.
+ - Reject counter name collisions introduced by OpenMetrics `_total` normalization,
+   including counters in families and the built-in GC and process collectors.
+ - Reserve generated `_count`, `_sum`, and `_bucket` metric names when registering
+   histogram and summary families, and reserve `_bucket` for standalone histograms.
 
 ## [v1.7.0] - 2026-11-28
 ### Added

@@ -104,11 +104,14 @@ ProcessCollector(::Function; kwargs...)
 
 function metric_names(::ProcessCollector)
     return (
-        "process_cpu_seconds_total", "process_start_time_seconds",
+        metric_names(Counter, "process_cpu_seconds_total")..., "process_start_time_seconds",
         "process_virtual_memory_bytes", "process_resident_memory_bytes", "process_open_fds",
-        "process_io_rchar_bytes_total", "process_io_wchar_bytes_total",
-        "process_io_syscr_total", "process_io_syscw_total", "process_io_read_bytes_total",
-        "process_io_write_bytes_total",
+        metric_names(Counter, "process_io_rchar_bytes_total")...,
+        metric_names(Counter, "process_io_wchar_bytes_total")...,
+        metric_names(Counter, "process_io_syscr_total")...,
+        metric_names(Counter, "process_io_syscw_total")...,
+        metric_names(Counter, "process_io_read_bytes_total")...,
+        metric_names(Counter, "process_io_write_bytes_total")...,
     )
 end
 
