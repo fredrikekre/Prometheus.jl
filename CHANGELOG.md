@@ -42,9 +42,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    including counters in families and the built-in GC and process collectors. ([#41])
  - Reserve generated `_count`, `_sum`, and `_bucket` metric names when registering
    histogram and summary families, and reserve `_bucket` for standalone histograms. ([#41])
- - Collect consistent histogram and summary snapshots while observations are recorded
-   concurrently, keeping histogram bucket counts cumulative, the `+Inf` bucket equal to
-   `_count`, and `_count` consistent with `_sum`. ([#42])
+ - Collect a consistent histogram snapshot while observations are recorded concurrently,
+   keeping bucket counts cumulative and the `+Inf` bucket equal to `_count`. ([#42])
 
 ## [v1.7.0] - 2026-11-28
 ### Added
