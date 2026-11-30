@@ -296,12 +296,12 @@ end
     end
 end
 
-@testset "Concurrent histogram snapshots" begin
-    for family in (false, true), value in (0.5, -0.5)
+@testset "Concurrent histogram and summary snapshots" begin
+    for C in (Prometheus.Histogram, Prometheus.Summary), family in (false, true), value in (0.5, -0.5)
         collector = family ?
-            Prometheus.Family{Prometheus.Histogram}("snapshot", "help", (:route,); registry = nothing) :
-            Prometheus.Histogram("snapshot", "help"; registry = nothing)
-        histogram = family ? collector[("test",)] : collector
+            Prometheus.Family{C}("snapshot", "help", (:route,); registry = nothing) :
+            C("snapshot", "help"; registry = nothing)
+        child = family ? collector[("test",)] : collector
         gate = Base.Event()
         stop = Threads.Atomic{Bool}(false)
         writers = min(4, max(1, Threads.nthreads() - 1))
@@ -315,7 +315,7 @@ end
                     recorded = 0
                     while !stop[]
                         for _ in 1:32
-                            Prometheus.observe(histogram, value)
+                            Prometheus.observe(child, value)
                             recorded += 1
                         end
                         # Allow the reader to run even in single-threaded test sessions.
@@ -331,13 +331,17 @@ end
             for _ in 1:100
                 metric = only(Prometheus.collect(collector))
                 count_sample, sum_sample = metric.samples[1:2]
-                bucket_values = [s.value for s in metric.samples[3:end]]
                 # All observations have the same value, so every bucket and the
                 # sum must agree with the count from this particular snapshot.
-                @test bucket_values == [count_sample.value * (value <= b) for b in histogram.buckets]
+                if C === Prometheus.Histogram
+                    bucket_values = [s.value for s in metric.samples[3:end]]
+                    @test bucket_values == [count_sample.value * (value <= b) for b in child.buckets]
+                end
                 @test sum_sample.value == count_sample.value * value
                 openmetrics_sum = value >= 0 || count_sample.value == 0
-                @test (count_sample.openmetrics, sum_sample.openmetrics) == (openmetrics_sum, openmetrics_sum)
+                # Summaries always expose _count; histograms only together with _sum.
+                openmetrics_count = C === Prometheus.Summary || openmetrics_sum
+                @test (count_sample.openmetrics, sum_sample.openmetrics) == (openmetrics_count, openmetrics_sum)
                 yield()
             end
         finally

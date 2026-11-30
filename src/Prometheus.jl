@@ -474,9 +474,11 @@ end
 mutable struct Summary <: Collector
     const metric_name::String
     const help::String
-    @atomic _count::Int
-    @atomic _sum::Float64
-    @atomic _negative_observations::Int
+    # The fields below are protected by `lock`.
+    const lock::ReentrantLock
+    _count::Int
+    _sum::Float64
+    _negative_observations::Int
 
     function Summary(
             metric_name::String, help::String;
@@ -484,7 +486,7 @@ mutable struct Summary <: Collector
         )
         initial_count = 0
         initial_sum = 0.0
-        summary = new(verify_metric_name(metric_name), help, initial_count, initial_sum, 0)
+        summary = new(verify_metric_name(metric_name), help, ReentrantLock(), initial_count, initial_sum, 0)
         if registry !== nothing
             register(registry, summary)
         end
@@ -535,20 +537,23 @@ infinite.
 function observe(summary::Summary, v::Real)
     v = convert(Float64, v)
     isfinite(v) || throw(ArgumentError("invalid value $v for observation: must be finite"))
-    # See observe(::Histogram, ::Real) for the ordering.
-    v < 0 && (@atomic summary._negative_observations += 1)
-    @atomic summary._sum += v
-    @atomic summary._count += 1
+    @lock summary.lock begin
+        v < 0 && (summary._negative_observations += 1)
+        summary._sum += v
+        summary._count += 1
+    end
     return nothing
 end
 
 function collect!(metrics::Vector, summary::Summary)
-    sum = @atomic summary._sum
-    openmetrics_sum = (@atomic summary._negative_observations) == 0
+    count, sum, negative_observations = @lock summary.lock begin
+        (summary._count, summary._sum, summary._negative_observations)
+    end
+    openmetrics_sum = negative_observations == 0
     metric = Metric(
         "summary", summary.metric_name, summary.help,
         [
-            Sample("_count", nothing, nothing, @atomic(summary._count)),
+            Sample("_count", nothing, nothing, count),
             Sample("_sum", nothing, nothing, sum; openmetrics = openmetrics_sum),
         ]
     )
