@@ -201,7 +201,7 @@ end
             @test c._count == 2
             @test c._sum == 2.0
             if C === Prometheus.Histogram
-                @test [counter[] for counter in c.bucket_counters] == [2 * (1.0 <= bucket) for bucket in c.buckets]
+                @test c.bucket_counters == [2 * (1.0 <= bucket) for bucket in c.buckets]
             end
         end
     end
@@ -507,7 +507,7 @@ end
     @test c.buckets == Prometheus.DEFAULT_BUCKETS
     @test c._count == 0
     @test c._sum == 0
-    @test all(x -> x[] == 0, c.bucket_counters)
+    @test all(==(0), c.bucket_counters)
     @test_throws(
         Prometheus.ArgumentError("metric name \"invalid-name\" is invalid"),
         Prometheus.Histogram("invalid-name", "help"),
@@ -518,14 +518,14 @@ end
     @test c._count == 1
     @test c._sum == v1
     for (ub, counter, known_count) in zip(c.buckets, c.bucket_counters, [zeros(Int, 9); ones(Int, 6)])
-        @test counter[] == (v1 > ub ? 0 : 1) == known_count
+        @test counter == (v1 > ub ? 0 : 1) == known_count
     end
     v2 = 10v1
     Prometheus.observe(c, v2)
     @test c._count == 2
     @test c._sum == v1 + v2
     for (ub, counter, known_count) in zip(c.buckets, c.bucket_counters, [zeros(Int, 9); [1, 1, 1, 1]; [2, 2]])
-        @test counter[] == ((v2 > ub && v1 > ub) ? 0 : v2 > ub ? 1 : 2) == known_count
+        @test counter == ((v2 > ub && v1 > ub) ? 0 : v2 > ub ? 1 : 2) == known_count
     end
     # Prometheus.collect(...)
     r = Prometheus.CollectorRegistry()
@@ -551,7 +551,7 @@ end
         @test (sample.label_names::Prometheus.LabelNames{1}).label_names === (:le,)
         @test (sample.label_values::Prometheus.LabelValues{1}).label_values ==
             (Prometheus.format_bucket_boundary(ub),)
-        @test sample.value == counter[] == known_count
+        @test sample.value == counter == known_count
     end
     # Prometheus.expose_metric(...)
     @test sprint(Prometheus.expose_metric, metric) ==
@@ -698,13 +698,13 @@ end
     Prometheus.@time collector sleep(0.1)
     @test collector._sum > 0.05
     @test collector._count == 1
-    ishist && @test (x -> x[]).(collector.bucket_counters) == [1, 1]
+    ishist && @test collector.bucket_counters == [1, 1]
     Prometheus.@time collector let
         sleep(0.1)
     end
     @test collector._sum > 0.1
     @test collector._count == 2
-    ishist && @test (x -> x[]).(collector.bucket_counters) == [2, 2]
+    ishist && @test collector.bucket_counters == [2, 2]
     Prometheus.@time collector f() = sleep(0.1)
     @sync begin
         @async f()
@@ -712,7 +712,7 @@ end
     end
     @test collector._sum > 0.2
     @test collector._count == 4
-    ishist && @test (x -> x[]).(collector.bucket_counters) == [4, 4]
+    ishist && @test collector.bucket_counters == [4, 4]
     Prometheus.@time collector function g()
         sleep(0.1)
     end
@@ -722,12 +722,12 @@ end
     end
     @test collector._sum > 0.3
     @test collector._count == 6
-    ishist && @test (x -> x[]).(collector.bucket_counters) == [6, 6]
+    ishist && @test collector.bucket_counters == [6, 6]
     if ishist
         # Use a value with enough headroom over the 1.0 bucket boundary that
         # a sleep undershoot cannot push us into the wrong bucket.
         Prometheus.@time collector sleep(2.0)
-        @test (x -> x[]).(collector.bucket_counters) == [6, 7]
+        @test collector.bucket_counters == [6, 7]
     end
 end
 
@@ -836,7 +836,7 @@ end
                     (:endpoint, :status_code, :le)
                 @test (sample.label_values::Prometheus.LabelValues{3}).label_values ==
                     (ls..., Prometheus.format_bucket_boundary(ub))
-                @test sample.value == counter[]
+                @test sample.value == counter
             end
         end
     else # Collector === Prometheus.Summary

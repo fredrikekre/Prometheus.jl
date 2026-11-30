@@ -338,12 +338,13 @@ const DEFAULT_BUCKETS = [
 mutable struct Histogram <: Collector
     const metric_name::String
     const help::String
-    const lock::ReentrantLock
     const buckets::Vector{Float64}
-    @atomic _count::Int
-    @atomic _sum::Float64
-    @atomic _negative_observations::Int
-    const bucket_counters::Vector{Threads.Atomic{Int}}
+    # The fields below are protected by `lock`.
+    const lock::ReentrantLock
+    _count::Int
+    _sum::Float64
+    _negative_observations::Int
+    const bucket_counters::Vector{Int}
 
     function Histogram(
             metric_name::String, help::String; buckets::Vector{Float64} = DEFAULT_BUCKETS,
@@ -358,9 +359,9 @@ mutable struct Histogram <: Collector
         length(buckets) < 2 && throw(ArgumentError("must have at least two buckets"))
         initial_sum = 0.0
         initial_count = 0
-        bucket_counters = [Threads.Atomic{Int}(0) for _ in 1:length(buckets)]
+        bucket_counters = zeros(Int, length(buckets))
         histogram = new(
-            verify_metric_name(metric_name), help, ReentrantLock(), buckets,
+            verify_metric_name(metric_name), help, buckets, ReentrantLock(),
             initial_count, initial_sum, 0, bucket_counters,
         )
         if registry !== nothing
@@ -424,13 +425,13 @@ function observe(histogram::Histogram, v::Real)
     v = convert(Float64, v)
     isfinite(v) || throw(ArgumentError("invalid value $v for observation: must be finite"))
     @lock histogram.lock begin
-        v < 0 && (@atomic histogram._negative_observations += 1)
-        @atomic histogram._sum += v
-        @atomic histogram._count += 1
-        for (bucket, bucket_counter) in zip(histogram.buckets, histogram.bucket_counters)
+        v < 0 && (histogram._negative_observations += 1)
+        histogram._sum += v
+        histogram._count += 1
+        for i in eachindex(histogram.buckets, histogram.bucket_counters)
             # TODO: Iterate in reverse and break early
-            if v <= bucket
-                Threads.atomic_add!(bucket_counter, 1)
+            if v <= histogram.buckets[i]
+                histogram.bucket_counters[i] += 1
             end
         end
     end
@@ -442,10 +443,8 @@ function collect!(metrics::Vector, histogram::Histogram)
     count, sum, negative_observations = @lock histogram.lock begin
         # Copy the complete state while observers are excluded. Allocate and
         # construct samples outside the lock to keep the critical section short.
-        for i in eachindex(bucket_counts)
-            bucket_counts[i] = histogram.bucket_counters[i][]
-        end
-        (@atomic(histogram._count), @atomic(histogram._sum), @atomic(histogram._negative_observations))
+        copyto!(bucket_counts, histogram.bucket_counters)
+        (histogram._count, histogram._sum, histogram._negative_observations)
     end
     label_names = LabelNames(("le",))
     samples = Vector{Sample}(undef, 2 + length(histogram.buckets))
