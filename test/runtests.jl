@@ -296,6 +296,62 @@ end
     end
 end
 
+@testset "Concurrent histogram snapshots" begin
+    for family in (false, true), value in (0.5, -0.5)
+        collector = family ?
+            Prometheus.Family{Prometheus.Histogram}("snapshot", "help", (:route,); registry = nothing) :
+            Prometheus.Histogram("snapshot", "help"; registry = nothing)
+        histogram = family ? collector[("test",)] : collector
+        gate = Base.Event()
+        stop = Threads.Atomic{Bool}(false)
+        writers = min(4, max(1, Threads.nthreads() - 1))
+        ready = Channel{Nothing}(writers)
+        tasks = Task[]
+        for _ in 1:writers
+            push!(
+                tasks, Threads.@spawn begin
+                    put!(ready, nothing)
+                    wait(gate)
+                    recorded = 0
+                    while !stop[]
+                        for _ in 1:32
+                            Prometheus.observe(histogram, value)
+                            recorded += 1
+                        end
+                        # Allow the reader to run even in single-threaded test sessions.
+                        yield()
+                    end
+                    recorded
+                end
+            )
+        end
+        try
+            foreach(_ -> take!(ready), 1:writers)
+            notify(gate)
+            for _ in 1:100
+                metric = only(Prometheus.collect(collector))
+                count_sample, sum_sample = metric.samples[1:2]
+                bucket_values = [s.value for s in metric.samples[3:end]]
+                # All observations have the same value, so every bucket and the
+                # sum must agree with the count from this particular snapshot.
+                @test bucket_values == [count_sample.value * (value <= b) for b in histogram.buckets]
+                @test sum_sample.value == count_sample.value * value
+                openmetrics_sum = value >= 0 || count_sample.value == 0
+                @test (count_sample.openmetrics, sum_sample.openmetrics) == (openmetrics_sum, openmetrics_sum)
+                yield()
+            end
+        finally
+            stop[] = true
+            notify(gate)
+            foreach(wait, tasks)
+        end
+        observations = sum(fetch, tasks)
+        metric = only(Prometheus.collect(collector))
+        @test observations > 0
+        @test metric.samples[1].value == observations
+    end
+end
+
 @testset "Prometheus.Counter" begin
     # Constructors and implicit registration
     empty!(Prometheus.DEFAULT_REGISTRY.collectors)
