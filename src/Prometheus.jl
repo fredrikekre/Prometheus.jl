@@ -11,12 +11,24 @@ if VERSION >= v"1.11.0-DEV.469"
             Counter, Gauge, Histogram, Summary, GCCollector, ProcessCollector,
             inc, dec, set, set_to_current_time, observe, @inprogress, @time,
             Family, labels, remove, clear,
-            expose
+            expose,
+            Collector, metric_names, collect!, Metric, Sample
         """
         eval(Meta.parse(str))
     end
 end
 
+# TODO: Simplify the interface for subtyping Collector. Implementing collect! currently
+# requires building Metric and Sample objects by hand, e.g.
+# `Sample(nothing, nothing, nothing, value)`. Options:
+#  - Document a pattern where a custom collector holds built-in collectors (a Gauge or
+#    Family{Gauge} with `registry = nothing`), updates them in collect!, and delegates
+#    collect! and metric_names to them. Metric and Sample could then become internal again.
+#  - Add a built-in callback-based counter (cf. CounterFunc in client_golang) for mirroring
+#    external cumulative values, which the delegation pattern cannot express since a
+#    Counter cannot be set.
+#  - Alternatively, add convenience constructors such as `Sample(value; suffix, labels)`
+#    and `Metric(type, name, help, value::Real)`, and validate the metric type string.
 abstract type Collector end
 
 metric_names(::Type{<:Collector}, name::String) = (name,)

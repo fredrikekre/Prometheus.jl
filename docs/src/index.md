@@ -180,7 +180,68 @@ Prometheus.ProcessCollector(::Function; kwargs...)
 
 ### Custom collectors
 
-RandomCollector
+A custom collector reads values from an existing source at scrape time. This is useful
+when another library already maintains the value, or when collecting a value requires
+querying the operating system. Subtype `Prometheus.Collector` and implement two methods:
+
+ - `Prometheus.metric_names(collector)`: return the metric names the collector reserves.
+   Include every family and sample name produced in either supported format, including
+   generated suffixes. The registry uses these names to reject collisions before scraping.
+   For a metric of type `"counter"`, OpenMetrics output writes samples as `name_total`,
+   so reserve both `name` and `name_total`. `Prometheus.metric_names(Prometheus.Counter, name)`
+   returns both names, with or without a trailing `_total` in `name`; similarly
+   `Prometheus.metric_names(Prometheus.Histogram, name)` and
+   `Prometheus.metric_names(Prometheus.Summary, name)` return the names generated for
+   those metric types.
+ - `Prometheus.collect!(metrics, collector)`: append `Prometheus.Metric` objects to the
+   supplied vector and return it. Keep the vector's existing entries, since other
+   collectors may have already appended their metrics.
+
+Each `Metric` contains its type, name, help text, and either one `Prometheus.Sample` or a
+vector of samples. An unlabeled sample uses `nothing` for its suffix, label names, and
+label values. The shared exposition code handles escaping and response formatting.
+
+`Collector`, `metric_names`, `collect!`, `Metric`, and `Sample` are public API (marked
+`public` on Julia 1.11 and later) but not exported, so refer to them with the
+`Prometheus.` prefix.
+
+For example, this collector calls a temperature-reading function on each scrape:
+
+```@example custom_collector
+using Prometheus
+
+struct TemperatureCollector{F} <: Prometheus.Collector
+    read_temperature::F
+end
+
+Prometheus.metric_names(::TemperatureCollector) = ("room_temperature_celsius",)
+
+function Prometheus.collect!(metrics::Vector, collector::TemperatureCollector)
+    value = collector.read_temperature()
+    sample = Prometheus.Sample(nothing, nothing, nothing, value)
+    metric = Prometheus.Metric(
+        "gauge", "room_temperature_celsius", "Current room temperature in degrees Celsius.",
+        sample,
+    )
+    push!(metrics, metric)
+    return metrics
+end
+
+registry = Prometheus.CollectorRegistry()
+temperature = Ref(21.5)
+collector = TemperatureCollector(() -> temperature[])
+Prometheus.register(registry, collector)
+
+# A subsequent scrape reads the latest value. Replace the callback with a sensor read
+# when using a real data source.
+temperature[] = 22.0
+Prometheus.expose(stdout, registry)
+```
+
+Use `Prometheus.unregister(registry, collector)` to remove it. A read callback should be
+safe to call concurrently if the collector is shared between registries, and should
+return promptly so it does not delay a scrape. Use valid metric and label names, and
+keep the names returned by `metric_names` stable for as long as the collector is registered.
 
 
 ## Labels

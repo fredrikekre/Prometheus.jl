@@ -6,6 +6,11 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
+### Added
+ - Document the custom collector interface with an executable temperature collector example.
+   `Collector`, `metric_names`, `collect!`, `Metric`, and `Sample` are now marked `public`.
+   The documentation explains that counters must reserve both `name` and `name_total`, and
+   that `Prometheus.metric_names(Prometheus.Counter, name)` returns both.
 ### Changed
  - OpenMetrics output omits histogram and summary `_sum` samples after a negative
    observation, and histogram `_sum` samples whenever bucket thresholds include negative
