@@ -184,13 +184,14 @@ end
 
 Increment the value of the counter with `v`. The value defaults to `v = 1`.
 
-Throw a `Prometheus.ArgumentError` if `v < 0` (a counter must not decrease).
+Throw a `Prometheus.ArgumentError` if `v < 0` (a counter must not decrease) or `v` is
+`NaN`. The counter is left unchanged when the value is rejected.
 """
 function inc(counter::Counter, v::Real = 1.0)
-    if v < 0
-        throw(ArgumentError("invalid value $v: a counter must not decrease"))
-    end
-    @atomic counter.value += convert(Float64, v)
+    v < 0 && throw(ArgumentError("invalid value $v: a counter must not decrease"))
+    v = convert(Float64, v)
+    isnan(v) && throw(ArgumentError("invalid value NaN for counter increment"))
+    @atomic counter.value += v
     return nothing
 end
 
@@ -395,11 +396,15 @@ end
 Add the observed value `v` to the histogram.
 This increases the sum and count of the histogram with `v` and `1`, respectively, and
 increments the counter for all buckets containing `v`.
+
+Throw a `Prometheus.ArgumentError`, leaving the histogram unchanged, if `v` is `NaN` or if
+adding `v` would make the sum `NaN` (observing `-Inf` after `Inf`, or vice versa).
 """
 function observe(histogram::Histogram, v::Real)
     v = convert(Float64, v)
+    isnan(v) && throw(ArgumentError("invalid value NaN for observation"))
+    add_to_sum!(histogram, v)
     @atomic histogram._count += 1
-    @atomic histogram._sum += v
     for (bucket, bucket_counter) in zip(histogram.buckets, histogram.bucket_counters)
         # TODO: Iterate in reverse and break early
         if v <= bucket
@@ -485,11 +490,31 @@ metric_names(::Type{Summary}, name::String) = (name * "_count", name * "_sum", n
 
 Add the observed value `v` to the summary.
 This increases the sum and count of the summary with `v` and `1`, respectively.
+
+Throw a `Prometheus.ArgumentError`, leaving the summary unchanged, if `v` is `NaN` or if
+adding `v` would make the sum `NaN` (observing `-Inf` after `Inf`, or vice versa).
 """
 function observe(summary::Summary, v::Real)
+    v = convert(Float64, v)
+    isnan(v) && throw(ArgumentError("invalid value NaN for observation"))
+    add_to_sum!(summary, v)
     @atomic summary._count += 1
-    @atomic summary._sum += convert(Float64, v)
     return nothing
+end
+
+# Add `v` to the `_sum` field with a compare-and-swap loop so that an observation that would
+# turn the sum into `NaN` (`Inf + -Inf`) can be rejected before anything is modified.
+function add_to_sum!(collector::Union{Histogram, Summary}, v::Float64)
+    old = @atomic collector._sum
+    while true
+        new = old + v
+        if isnan(new)
+            throw(ArgumentError("invalid value $v for observation: the sum would become NaN"))
+        end
+        old, success = @atomicreplace collector._sum old => new
+        success && return nothing
+    end
+    return
 end
 
 function collect!(metrics::Vector, summary::Summary)

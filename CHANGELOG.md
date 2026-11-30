@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Changed
+ - `inc(::Counter, NaN)` and `observe(::Union{Histogram, Summary}, NaN)` now throw a
+   `Prometheus.ArgumentError` before changing any values, counts, or buckets. Histogram and
+   summary observations that would turn the sum into `NaN` (`-Inf` after `Inf`, or vice
+   versa) are rejected the same way. Gauges continue to accept `NaN`.
  - Registering collectors whose names collide after OpenMetrics `_total` normalization now
    throws an `ArgumentError`, even though such combinations produce valid Prometheus text
    format output. For example, `Counter("foo")` together with `Gauge("foo_total")`, or a

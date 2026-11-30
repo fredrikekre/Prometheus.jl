@@ -169,6 +169,63 @@ end
     @test count("latency_bucket{le=\"+Inf\"} 1\n", output) == 1
 end
 
+@testset "NaN updates leave collectors unchanged" begin
+    for C in (Prometheus.Counter, Prometheus.Histogram, Prometheus.Summary), family in (false, true)
+        r = Prometheus.CollectorRegistry()
+        c = if family
+            f = Prometheus.Family{C}("metric", "help", (:route,); registry = r)
+            f[("/",)]
+        else
+            C("metric", "help"; registry = r)
+        end
+        update = C === Prometheus.Counter ? Prometheus.inc : Prometheus.observe
+        update(c, 1.0)
+        snapshot() = (
+            sprint(Prometheus.expose, r),
+            sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r),
+        )
+        before = snapshot()
+        for v in (Float16(NaN), Float32(NaN), NaN, BigFloat(NaN))
+            @test_throws Prometheus.ArgumentError update(c, v)
+            @test snapshot() == before
+        end
+        # A rejected observation must not affect later valid updates.
+        update(c, 1.0)
+        if C === Prometheus.Counter
+            @test c.value == 2.0
+        else
+            @test c._count == 2
+            @test c._sum == 2.0
+            if C === Prometheus.Histogram
+                @test [counter[] for counter in c.bucket_counters] == [2 * (1.0 <= bucket) for bucket in c.buckets]
+            end
+        end
+    end
+    # Infinite observations are accepted, but not ones that would make the sum NaN.
+    for C in (Prometheus.Histogram, Prometheus.Summary), (a, b) in ((Inf, -Inf), (-Inf, Inf))
+        r = Prometheus.CollectorRegistry()
+        c = C("metric", "help"; registry = r)
+        Prometheus.observe(c, a)
+        before = sprint(Prometheus.expose, r)
+        @test_throws(
+            Prometheus.ArgumentError("invalid value $b for observation: the sum would become NaN"),
+            Prometheus.observe(c, b),
+        )
+        @test sprint(Prometheus.expose, r) == before
+        @test c._count == 1
+        @test c._sum == a
+        Prometheus.observe(c, a)
+        @test c._count == 2
+        @test c._sum == a
+    end
+    # Gauges explicitly retain support for NaN values.
+    for update in (Prometheus.set, Prometheus.inc, Prometheus.dec)
+        g = Prometheus.Gauge("gauge", "help"; registry = nothing)
+        update(g, NaN)
+        @test isnan(g.value)
+    end
+end
+
 @testset "Prometheus.Counter" begin
     # Constructors and implicit registration
     empty!(Prometheus.DEFAULT_REGISTRY.collectors)
@@ -190,6 +247,15 @@ end
     Prometheus.inc(c, 2)
     @test c.value == 3
     @test_throws Prometheus.ArgumentError Prometheus.inc(c, -1)
+    # Validate the original Real value before Float64 underflow can turn a
+    # negative increment into -0.0 and bypass the negativity check.
+    before = c.value
+    for v in (BigFloat("-1e-400"), -big(1) // big(10)^400)
+        @test v < 0
+        @test iszero(Float64(v))
+        @test_throws Prometheus.ArgumentError Prometheus.inc(c, v)
+        @test c.value == before
+    end
     # Prometheus.collect(...)
     metrics = Prometheus.collect(c)
     @test length(metrics) == 1
