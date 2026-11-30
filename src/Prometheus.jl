@@ -416,13 +416,18 @@ the histogram has negative bucket thresholds. OpenMetrics requires sums to behav
 as counters. When the sum is omitted, OpenMetrics also omits `_count`; the count
 remains available from the `+Inf` bucket. Prometheus text still exposes `_count`.
 
-Throw a `Prometheus.ArgumentError`, leaving the histogram unchanged, if `v` is `NaN` or if
-adding `v` would make the sum `NaN` (observing `-Inf` after `Inf`, or vice versa).
+Throw a `Prometheus.ArgumentError`, leaving the histogram unchanged, if `v` is `NaN` or
+infinite.
 """
 function observe(histogram::Histogram, v::Real)
     v = convert(Float64, v)
-    isnan(v) && throw(ArgumentError("invalid value NaN for observation"))
-    add_to_sum!(histogram, v)
+    isfinite(v) || throw(ArgumentError("invalid value $v for observation: must be finite"))
+    # Publish negative observations before modifying the sum, so concurrent scrapes
+    # cannot expose a decreasing sum as an OpenMetrics counter. Observations are finite,
+    # so the sum cannot become NaN: once it overflows to ±Inf, finite values leave it
+    # unchanged.
+    v < 0 && (@atomic histogram._negative_observations += 1)
+    @atomic histogram._sum += v
     @atomic histogram._count += 1
     for (bucket, bucket_counter) in zip(histogram.buckets, histogram.bucket_counters)
         # TODO: Iterate in reverse and break early
@@ -521,39 +526,17 @@ Negative observations are accepted. Prometheus text output includes their sum, b
 OpenMetrics output omits the sum after the first negative observation because it can
 no longer behave as a counter. The count is still exposed.
 
-Throw a `Prometheus.ArgumentError`, leaving the summary unchanged, if `v` is `NaN` or if
-adding `v` would make the sum `NaN` (observing `-Inf` after `Inf`, or vice versa).
+Throw a `Prometheus.ArgumentError`, leaving the summary unchanged, if `v` is `NaN` or
+infinite.
 """
 function observe(summary::Summary, v::Real)
     v = convert(Float64, v)
-    isnan(v) && throw(ArgumentError("invalid value NaN for observation"))
-    add_to_sum!(summary, v)
+    isfinite(v) || throw(ArgumentError("invalid value $v for observation: must be finite"))
+    # See observe(::Histogram, ::Real) for the ordering.
+    v < 0 && (@atomic summary._negative_observations += 1)
+    @atomic summary._sum += v
     @atomic summary._count += 1
     return nothing
-end
-
-# Add `v` to the `_sum` field with a compare-and-swap loop so that an observation that would
-# turn the sum into `NaN` (`Inf + -Inf`) can be rejected without changing the sum, count,
-# or buckets.
-function add_to_sum!(collector::Union{Histogram, Summary}, v::Float64)
-    # Publish negative observations before modifying the sum, so concurrent scrapes
-    # cannot expose a decreasing sum as an OpenMetrics counter. Count both accepted
-    # and pending observations, rolling back the pending count if an update is rejected.
-    # The NaN check below is the only way out of the loop other than success, so the
-    # rollback happens right before the throw.
-    negative = v < 0
-    negative && (@atomic collector._negative_observations += 1)
-    old = @atomic collector._sum
-    while true
-        new = old + v
-        if isnan(new)
-            negative && (@atomic collector._negative_observations -= 1)
-            throw(ArgumentError("invalid value $v for observation: the sum would become NaN"))
-        end
-        old, success = @atomicreplace collector._sum old => new
-        success && return nothing
-    end
-    return
 end
 
 function collect!(metrics::Vector, summary::Summary)

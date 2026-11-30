@@ -18,10 +18,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
    Negative observations remain accepted and Prometheus text output still includes sums.
    When a histogram sum is omitted, its `_count` sample is also omitted as required by
    OpenMetrics; the count remains available in the `+Inf` bucket. ([#41])
- - `inc(::Counter, NaN)` and `observe(::Union{Histogram, Summary}, NaN)` now throw a
-   `Prometheus.ArgumentError` before changing any values, counts, or buckets. Histogram and
-   summary observations that would turn the sum into `NaN` (`-Inf` after `Inf`, or vice
-   versa) are rejected the same way. Gauges continue to accept `NaN`. ([#41])
+ - `inc(::Counter, NaN)` and `observe(::Union{Histogram, Summary}, v)` with `NaN` or infinite
+   `v` now throw a `Prometheus.ArgumentError` before changing any values, counts, or
+   buckets, so histogram and summary sums can never become `NaN`. Gauges continue to accept
+   `NaN`. ([#41])
  - Registering collectors whose names collide after OpenMetrics `_total` normalization now
    throws an `ArgumentError`, even though such combinations produce valid Prometheus text
    format output. For example, `Counter("foo")` together with `Gauge("foo_total")`, or a

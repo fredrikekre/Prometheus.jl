@@ -169,7 +169,7 @@ end
     @test count("latency_bucket{le=\"+Inf\"} 1\n", output) == 1
 end
 
-@testset "NaN updates leave collectors unchanged" begin
+@testset "Invalid updates leave collectors unchanged" begin
     for C in (Prometheus.Counter, Prometheus.Histogram, Prometheus.Summary), family in (false, true)
         r = Prometheus.CollectorRegistry()
         c = if family
@@ -185,7 +185,11 @@ end
             sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r),
         )
         before = snapshot()
-        for v in (Float16(NaN), Float32(NaN), NaN, BigFloat(NaN))
+        invalid = (Float16(NaN), Float32(NaN), NaN, BigFloat(NaN))
+        if C !== Prometheus.Counter
+            invalid = (invalid..., Inf, -Inf, Float32(Inf), big(-Inf))
+        end
+        for v in invalid
             @test_throws Prometheus.ArgumentError update(c, v)
             @test snapshot() == before
         end
@@ -201,24 +205,12 @@ end
             end
         end
     end
-    # Infinite observations are accepted, but not ones that would make the sum NaN.
-    for C in (Prometheus.Histogram, Prometheus.Summary), (a, b) in ((Inf, -Inf), (-Inf, Inf))
-        r = Prometheus.CollectorRegistry()
-        c = C("metric", "help"; registry = r)
-        Prometheus.observe(c, a)
-        before = sprint(Prometheus.expose, r)
-        before_om = sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r)
-        @test_throws(
-            Prometheus.ArgumentError("invalid value $b for observation: the sum would become NaN"),
-            Prometheus.observe(c, b),
-        )
-        @test sprint(Prometheus.expose, r) == before
-        @test sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r) == before_om
-        @test c._count == 1
-        @test c._sum == a
-        Prometheus.observe(c, a)
-        @test c._count == 2
-        @test c._sum == a
+    # Finite observations can overflow the sum to Inf, which then stays Inf.
+    for C in (Prometheus.Histogram, Prometheus.Summary), x in (floatmax(), -floatmax())
+        c = C("metric", "help"; registry = nothing)
+        foreach(v -> Prometheus.observe(c, v), (x, x, -x))
+        @test c._count == 3
+        @test c._sum == sign(x) * Inf
     end
     # Gauges explicitly retain support for NaN values.
     for update in (Prometheus.set, Prometheus.inc, Prometheus.dec)
@@ -301,33 +293,6 @@ end
         @test c._count == 4000
         @test c._sum == 0.0
         @test !occursin("signed_sum", sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r))
-        # Racing infinities: exactly one sign wins and the other is rejected. Only
-        # accepted negative observations may permanently hide the sum. Rejected -Inf
-        # observations must leave the +Inf sum (and histogram count) exposed.
-        for _ in 1:25
-            r = Prometheus.CollectorRegistry()
-            c = C("signed", "help"; registry = r)
-            gate = Base.Event()
-            tasks = [
-                Threads.@spawn begin
-                        wait(gate)
-                        try
-                            Prometheus.observe(c, v)
-                            true
-                    catch e
-                            e isa Prometheus.ArgumentError || rethrow()
-                            false
-                    end
-                    end for v in repeat([Inf, -Inf], 8)
-            ]
-            notify(gate)
-            @test count(fetch, tasks) == 8
-            @test c._count == 8
-            @test isinf(c._sum)
-            om = sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r)
-            @test occursin("signed_sum", om) == (c._sum == Inf)
-            @test occursin("signed_count", om) == (C === Prometheus.Summary || c._sum == Inf)
-        end
     end
 end
 
