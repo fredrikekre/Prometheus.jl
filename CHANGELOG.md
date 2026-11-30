@@ -5,7 +5,7 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [v1.8.0] - 2026-11-30
 ### Added
  - Document the custom collector interface with an executable temperature collector example.
    `Collector`, `metric_names`, `collect!`, `Metric`, and `Sample` are now marked `public`.
@@ -185,6 +185,7 @@ See [README.md](README.md) for details and documentation.
 [v1.5.1]: https://github.com/fredrikekre/Prometheus.jl/releases/tag/v1.5.1
 [v1.6.0]: https://github.com/fredrikekre/Prometheus.jl/releases/tag/v1.6.0
 [v1.7.0]: https://github.com/fredrikekre/Prometheus.jl/releases/tag/v1.7.0
+[v1.8.0]: https://github.com/fredrikekre/Prometheus.jl/releases/tag/v1.8.0
 [#6]: https://github.com/fredrikekre/Prometheus.jl/issues/6
 [#7]: https://github.com/fredrikekre/Prometheus.jl/issues/7
 [#10]: https://github.com/fredrikekre/Prometheus.jl/issues/10
