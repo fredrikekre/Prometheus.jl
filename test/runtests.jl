@@ -991,29 +991,18 @@ end
                 tasks, Threads.@spawn begin
                     put!(started, nothing)
                     Prometheus.initialize_process_collector(c)
-                    (
-                        @atomic(c.initialized), @atomic(c.system_boot_time),
-                        @atomic(c.clock_ticks_per_second), @atomic(c.pagesize),
-                    )
                 end
             )
         end
         for _ in 1:16
             take!(started)
         end
-        @test (@atomic c.initialized) === C_NULL
+        @test c.initialized === C_NULL
         @test all(t -> !istaskdone(t), tasks)
     end
     results = fetch.(tasks)
-    @test results[1][1] !== C_NULL
-    @test all(==(results[1]), results)
-    # The initialized fast path must not acquire the lock again.
-    task = lock(c.lock) do
-        t = Threads.@spawn Prometheus.initialize_process_collector(c)
-        @test timedwait(() -> istaskdone(t), 10) == :ok
-        t
-    end
-    fetch(task)
+    @test c.initialized !== C_NULL
+    @test all(==((c.system_boot_time, c.clock_ticks_per_second, c.pagesize)), results)
 end
 
 @testset "Cached ProcessCollector initialization" begin
@@ -1030,8 +1019,8 @@ end
                 include($(repr(joinpath(@__DIR__, "..", "src", "process_collector.jl"))))
                 const COLLECTOR = ProcessCollector(; registry = nothing)
                 initialize_process_collector(COLLECTOR)
-                @assert (@atomic COLLECTOR.initialized) !== C_NULL
-                @atomic COLLECTOR.system_boot_time = -1
+                @assert COLLECTOR.initialized !== C_NULL
+                COLLECTOR.system_boot_time = -1
             end
             """,
         )
@@ -1039,11 +1028,11 @@ end
         pushfirst!(LOAD_PATH, $(repr(dir)))
         using ProcessCollectorCache
         c = ProcessCollectorCache.COLLECTOR
-        @assert (@atomic c.initialized) === C_NULL
-        @assert (@atomic c.system_boot_time) == -1
+        @assert c.initialized === C_NULL
+        @assert c.system_boot_time == -1
         ProcessCollectorCache.initialize_process_collector(c)
-        @assert (@atomic c.initialized) !== C_NULL
-        @assert (@atomic c.system_boot_time) >= 0
+        @assert c.initialized !== C_NULL
+        @assert c.system_boot_time >= 0
         """
         cmd = `$(Base.julia_cmd()) --startup-file=no --compiled-modules=yes --project=@stdlib -e $script`
         @test success(addenv(cmd, "JULIA_DEPOT_PATH" => joinpath(dir, "depot")))

@@ -6,11 +6,12 @@
 
 mutable struct ProcessCollector <: Collector
     const pid::Function
+    # The fields below are protected by `lock`.
     const lock::ReentrantLock
-    @atomic initialized::Ptr{Nothing}
-    @atomic system_boot_time::Int
-    @atomic clock_ticks_per_second::Int
-    @atomic pagesize::Int
+    initialized::Ptr{Nothing}
+    system_boot_time::Int
+    clock_ticks_per_second::Int
+    pagesize::Int
     function ProcessCollector(
             pid::Function = () -> "self";
             registry::Union{CollectorRegistry, Nothing} = DEFAULT_REGISTRY,
@@ -31,42 +32,40 @@ end
 # the precompilation serialize/deserialize process). Important to note is that this property
 # holds even if the collector was initialized in the process that output the serialized
 # file. This would not be hold for e.g. a initialized::Bool field.
+#
+# Returns the process parameters `(system_boot_time, clock_ticks_per_second, pagesize)`.
+# The lock is taken on every call, which is cheap compared to the rest of a scrape.
 function initialize_process_collector(procc::ProcessCollector)
-    if (@atomic :acquire procc.initialized) !== C_NULL
-        return
-    end
     @lock procc.lock begin
-        # Another task may have completed initialization while we waited for the lock.
-        if (@atomic :acquire procc.initialized) !== C_NULL
-            return
-        end
-        system_boot_time = 0
-        try
-            proc_stat = read("/proc/stat", String)
-            m = match(r"^btime\s+(\d+)"m, proc_stat)::RegexMatch
-            system_boot_time = parse(Int, m.captures[1]::AbstractString)
-        catch e
-            @debug "ProcessCollector: /proc is not available or not readable, disabling." e
-        end
-        # Julia queries the host clock-tick rate at startup. Its runtime page-size
-        # helper is also available on Julia 1.10, before Sys.PAGESIZE was introduced.
-        clock_ticks_per_second = max(0, Int(Sys.SC_CLK_TCK))
-        pagesize = Sys.isunix() ? max(0, Int(ccall(:jl_getpagesize, Clong, ()))) : 0
-        if system_boot_time > 0
-            if clock_ticks_per_second == 0
-                @debug "ProcessCollector: could not determine the clock-tick rate, partially disabling."
+        if procc.initialized === C_NULL
+            system_boot_time = 0
+            try
+                proc_stat = read("/proc/stat", String)
+                m = match(r"^btime\s+(\d+)"m, proc_stat)::RegexMatch
+                system_boot_time = parse(Int, m.captures[1]::AbstractString)
+            catch e
+                @debug "ProcessCollector: /proc is not available or not readable, disabling." e
             end
-            if pagesize == 0
-                @debug "ProcessCollector: could not determine the page size, partially disabling."
+            # Julia queries the host clock-tick rate at startup. Its runtime page-size
+            # helper is also available on Julia 1.10, before Sys.PAGESIZE was introduced.
+            clock_ticks_per_second = max(0, Int(Sys.SC_CLK_TCK))
+            pagesize = Sys.isunix() ? max(0, Int(ccall(:jl_getpagesize, Clong, ()))) : 0
+            if system_boot_time > 0
+                if clock_ticks_per_second == 0
+                    @debug "ProcessCollector: could not determine the clock-tick rate, partially disabling."
+                end
+                if pagesize == 0
+                    @debug "ProcessCollector: could not determine the page size, partially disabling."
+                end
             end
+            # Set the values
+            procc.system_boot_time = system_boot_time
+            procc.clock_ticks_per_second = clock_ticks_per_second
+            procc.pagesize = pagesize
+            procc.initialized = Ptr{Nothing}(0xdeadbeef % UInt)
         end
-        # Set the values and return
-        @atomic procc.system_boot_time = system_boot_time
-        @atomic procc.clock_ticks_per_second = clock_ticks_per_second
-        @atomic procc.pagesize = pagesize
-        @atomic :release procc.initialized = Ptr{Nothing}(0xdeadbeef % UInt)
+        return (procc.system_boot_time, procc.clock_ticks_per_second, procc.pagesize)
     end
-    return
 end
 
 """
@@ -111,15 +110,10 @@ function metric_names(::ProcessCollector)
 end
 
 function collect!(metrics::Vector, procc::ProcessCollector)
-    initialize_process_collector(procc)
-    @assert procc.initialized !== C_NULL
-    # Unpack variables
-    system_boot_time = procc.system_boot_time
-    clock_ticks_per_second = procc.clock_ticks_per_second
-    pagesize = procc.pagesize
+    system_boot_time, clock_ticks_per_second, pagesize = initialize_process_collector(procc)
     # If reading the system boot time from /proc/stat failed then that is used as an
     # indicator for a missing or unreadable /proc fs so then return early
-    procc.system_boot_time == 0 && return metrics
+    system_boot_time == 0 && return metrics
     # Fetch the pid
     pid = try
         String(strip(string(procc.pid()::Union{AbstractString, Integer})))::String
