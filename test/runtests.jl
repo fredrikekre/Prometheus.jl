@@ -66,6 +66,36 @@ end
     end
 end
 
+@testset "Histogram bucket validation" begin
+    for buckets in (
+            [1.0, 1.0, Inf], [1.0, Inf, Inf], [-0.0, 0.0, Inf],
+            [NaN], [1.0, NaN], [NaN, Inf], [2.0, 1.0],
+        )
+        r = Prometheus.CollectorRegistry()
+        @test_throws(
+            Prometheus.ArgumentError("buckets must be strictly increasing and not NaN"),
+            Prometheus.Histogram("latency", "help"; buckets = buckets, registry = r),
+        )
+        @test isempty(r.collectors)
+        r = Prometheus.CollectorRegistry()
+        @test_throws(
+            Prometheus.ArgumentError("buckets must be strictly increasing and not NaN"),
+            Prometheus.Family{Prometheus.Histogram}("latency", "help", (:route,); buckets = buckets, registry = r),
+        )
+        @test isempty(r.collectors)
+    end
+    # Appending +Inf leaves the caller's boundaries unchanged and emits each bucket once.
+    buckets = [-1.0, 0.0, 1.0]
+    r = Prometheus.CollectorRegistry()
+    h = Prometheus.Histogram("latency", "help"; buckets = buckets, registry = r)
+    @test buckets == [-1.0, 0.0, 1.0]
+    @test h.buckets == [-1.0, 0.0, 1.0, Inf]
+    Prometheus.observe(h, 0.5)
+    output = sprint(Prometheus.expose, r)
+    @test count("latency_bucket{le=\"1.0\"} 1\n", output) == 1
+    @test count("latency_bucket{le=\"+Inf\"} 1\n", output) == 1
+end
+
 @testset "Prometheus.Counter" begin
     # Constructors and implicit registration
     empty!(Prometheus.DEFAULT_REGISTRY.collectors)

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 ### Fixed
+ - Require strictly increasing histogram bucket boundaries and reject `NaN`, preventing
+   duplicate bucket samples (including equivalent `-0.0` and `0.0` boundaries). Invalid
+   buckets for histogram families are now reported when the family is constructed instead
+   of on the first call to `labels`.
  - Reject duplicate family label names and the reserved `le` label on histogram families
    during construction, before they can produce invalid samples.
 

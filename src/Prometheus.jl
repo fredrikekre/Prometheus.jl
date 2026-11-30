@@ -313,7 +313,9 @@ mutable struct Histogram <: Collector
         )
         # Make a copy of and verify buckets
         buckets = copy(buckets)
-        issorted(buckets) || throw(ArgumentError("buckets must be sorted"))
+        if any(isnan, buckets) || !all(i -> buckets[i - 1] < buckets[i], 2:length(buckets))
+            throw(ArgumentError("buckets must be strictly increasing and not NaN"))
+        end
         length(buckets) > 0 && buckets[end] != Inf && push!(buckets, Inf)
         length(buckets) < 2 && throw(ArgumentError("must have at least two buckets"))
         initial_sum = 0.0
@@ -341,7 +343,8 @@ Construct a Histogram collector.
 
 **Keyword arguments**
  - `buckets :: Vector{Float64}`: the upper bounds for the histogram buckets. The buckets
-   must be sorted. `Inf` will be added as a last bucket if not already included. The default
+   must be strictly increasing and must not contain `NaN`. `Inf` will be added as a last
+   bucket if not already included. The default
    buckets are `DEFAULT_BUCKETS = $(DEFAULT_BUCKETS)`.
  - `registry :: Prometheus.CollectorRegistry`: the registry in which to register the
    collector. If not specified the default registry is used. Pass `registry = nothing` to
@@ -708,6 +711,9 @@ struct Family{C, N, F} <: Collector
         if C === Histogram && :le in labels.label_names
             throw(ArgumentError("label name \"le\" is reserved for histogram buckets"))
         end
+        # Construct (and discard) one child so that invalid arguments (e.g. histogram
+        # buckets) are reported here instead of on the first call to `labels`.
+        constructor()
         N = length(labels.label_names)
         children = Dict{LabelValues{N}, C}()
         lock = ReentrantLock()
