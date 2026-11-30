@@ -42,6 +42,260 @@ using Test: @test, @test_logs, @test_throws, @testset
     )
 end
 
+@testset "Generated metric name collisions" begin
+    for C in (Prometheus.Summary, Prometheus.Histogram)
+        suffixes = C === Prometheus.Histogram ? ("_count", "_sum", "_bucket") : ("_count", "_sum")
+        for family in (false, true), suffix in suffixes, reverse_order in (false, true)
+            r = Prometheus.CollectorRegistry()
+            collector = family ?
+                Prometheus.Family{C}("latency", "help", (:route,); registry = nothing) :
+                C("latency", "help"; registry = nothing)
+            gauge = Prometheus.Gauge("latency" * suffix, "help"; registry = nothing)
+            first, second = reverse_order ? (gauge, collector) : (collector, gauge)
+            Prometheus.register(r, first)
+            @test_throws Prometheus.ArgumentError Prometheus.register(r, second)
+            @test length(r.collectors) == 1
+            Prometheus.unregister(r, first)
+            Prometheus.register(r, second)
+            @test second in r.collectors
+        end
+    end
+end
+
+@testset "OpenMetrics counter name collisions" begin
+    for name in ("requests", "requests_total"), family in (false, true)
+        for conflict in ("requests", "requests_total"), reverse_order in (false, true)
+            r = Prometheus.CollectorRegistry()
+            counter = family ?
+                Prometheus.Family{Prometheus.Counter}(name, "help", (:route,); registry = nothing) :
+                Prometheus.Counter(name, "help"; registry = nothing)
+            gauge = Prometheus.Gauge(conflict, "help"; registry = nothing)
+            first, second = reverse_order ? (gauge, counter) : (counter, gauge)
+            Prometheus.register(r, first)
+            @test_throws Prometheus.ArgumentError Prometheus.register(r, second)
+            @test length(r.collectors) == 1
+        end
+    end
+    for reverse_order in (false, true)
+        r = Prometheus.CollectorRegistry()
+        names = reverse_order ? ("requests_total", "requests") : ("requests", "requests_total")
+        Prometheus.Counter(names[1], "help"; registry = r)
+        @test_throws Prometheus.ArgumentError Prometheus.Counter(names[2], "help"; registry = r)
+    end
+    for (C, name) in ((Prometheus.GCCollector, "julia_gc_alloc"), (Prometheus.ProcessCollector, "process_cpu_seconds"))
+        for reverse_order in (false, true)
+            r = Prometheus.CollectorRegistry()
+            collector = C(; registry = nothing)
+            gauge = Prometheus.Gauge(name, "help"; registry = nothing)
+            first, second = reverse_order ? (gauge, collector) : (collector, gauge)
+            Prometheus.register(r, first)
+            @test_throws Prometheus.ArgumentError Prometheus.register(r, second)
+        end
+    end
+    # Gauge names do not undergo counter normalization.
+    r = Prometheus.CollectorRegistry()
+    Prometheus.Gauge("requests", "help"; registry = r)
+    Prometheus.Gauge("requests_total", "help"; registry = r)
+    @test length(r.collectors) == 2
+end
+
+@testset "Counter name \"_total\"" begin
+    err = Prometheus.ArgumentError(
+        "metric name \"_total\" is invalid for a counter: the name must not be empty without the \"_total\" suffix",
+    )
+    r = Prometheus.CollectorRegistry()
+    @test_throws err Prometheus.Counter("_total", "help"; registry = r)
+    @test_throws err Prometheus.Family{Prometheus.Counter}("_total", "help", (:route,); registry = r)
+    @test isempty(r.collectors)
+    # Names that keep a non-empty base, and non-counters, are still accepted.
+    for name in ("x_total", "__total", ":_total")
+        c = Prometheus.Counter(name, "help"; registry = r)
+        @test c in r.collectors
+    end
+    @test Prometheus.Gauge("_total", "help"; registry = r) in r.collectors
+end
+
+@testset "Family label validation" begin
+    for names in ((:route, :route), ("route", "route"))
+        @test_throws Prometheus.ArgumentError("label names must be unique") Prometheus.LabelNames(names)
+        for C in (Prometheus.Counter, Prometheus.Gauge, Prometheus.Histogram, Prometheus.Summary)
+            r = Prometheus.CollectorRegistry()
+            @test_throws Prometheus.ArgumentError Prometheus.Family{C}("requests", "help", names; registry = r)
+            @test isempty(r.collectors)
+        end
+    end
+    for names in ((:le,), ("le",), @NamedTuple{route::String, le::String})
+        r = Prometheus.CollectorRegistry()
+        @test_throws(
+            Prometheus.ArgumentError("label name \"le\" is reserved for histogram buckets"),
+            Prometheus.Family{Prometheus.Histogram}("latency", "help", names; registry = r),
+        )
+        @test isempty(r.collectors)
+    end
+    # The histogram-specific reservation does not apply to other collectors.
+    for C in (Prometheus.Counter, Prometheus.Gauge, Prometheus.Summary)
+        f = Prometheus.Family{C}("requests", "help", (:le,); registry = nothing)
+        @test f[("value",)] isa C
+    end
+end
+
+@testset "Histogram bucket validation" begin
+    for buckets in (
+            [1.0, 1.0, Inf], [1.0, Inf, Inf], [-0.0, 0.0, Inf],
+            [NaN], [1.0, NaN], [NaN, Inf], [2.0, 1.0],
+        )
+        r = Prometheus.CollectorRegistry()
+        @test_throws(
+            Prometheus.ArgumentError("buckets must be strictly increasing and not NaN"),
+            Prometheus.Histogram("latency", "help"; buckets = buckets, registry = r),
+        )
+        @test isempty(r.collectors)
+        r = Prometheus.CollectorRegistry()
+        @test_throws(
+            Prometheus.ArgumentError("buckets must be strictly increasing and not NaN"),
+            Prometheus.Family{Prometheus.Histogram}("latency", "help", (:route,); buckets = buckets, registry = r),
+        )
+        @test isempty(r.collectors)
+    end
+    # Appending +Inf leaves the caller's boundaries unchanged and emits each bucket once.
+    buckets = [-1.0, 0.0, 1.0]
+    r = Prometheus.CollectorRegistry()
+    h = Prometheus.Histogram("latency", "help"; buckets = buckets, registry = r)
+    @test buckets == [-1.0, 0.0, 1.0]
+    @test h.buckets == [-1.0, 0.0, 1.0, Inf]
+    Prometheus.observe(h, 0.5)
+    output = sprint(Prometheus.expose, r)
+    @test count("latency_bucket{le=\"1.0\"} 1\n", output) == 1
+    @test count("latency_bucket{le=\"+Inf\"} 1\n", output) == 1
+end
+
+@testset "Invalid updates leave collectors unchanged" begin
+    for C in (Prometheus.Counter, Prometheus.Histogram, Prometheus.Summary), family in (false, true)
+        r = Prometheus.CollectorRegistry()
+        c = if family
+            f = Prometheus.Family{C}("metric", "help", (:route,); registry = r)
+            f[("/",)]
+        else
+            C("metric", "help"; registry = r)
+        end
+        update = C === Prometheus.Counter ? Prometheus.inc : Prometheus.observe
+        update(c, 1.0)
+        snapshot() = (
+            sprint(Prometheus.expose, r),
+            sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r),
+        )
+        before = snapshot()
+        invalid = (Float16(NaN), Float32(NaN), NaN, BigFloat(NaN))
+        if C !== Prometheus.Counter
+            invalid = (invalid..., Inf, -Inf, Float32(Inf), big(-Inf))
+        end
+        for v in invalid
+            @test_throws Prometheus.ArgumentError update(c, v)
+            @test snapshot() == before
+        end
+        # A rejected observation must not affect later valid updates.
+        update(c, 1.0)
+        if C === Prometheus.Counter
+            @test c.value == 2.0
+        else
+            @test c._count == 2
+            @test c._sum == 2.0
+            if C === Prometheus.Histogram
+                @test [counter[] for counter in c.bucket_counters] == [2 * (1.0 <= bucket) for bucket in c.buckets]
+            end
+        end
+    end
+    # Finite observations can overflow the sum to Inf, which then stays Inf.
+    for C in (Prometheus.Histogram, Prometheus.Summary), x in (floatmax(), -floatmax())
+        c = C("metric", "help"; registry = nothing)
+        foreach(v -> Prometheus.observe(c, v), (x, x, -x))
+        @test c._count == 3
+        @test c._sum == sign(x) * Inf
+    end
+    # Gauges explicitly retain support for NaN values.
+    for update in (Prometheus.set, Prometheus.inc, Prometheus.dec)
+        g = Prometheus.Gauge("gauge", "help"; registry = nothing)
+        update(g, NaN)
+        @test isnan(g.value)
+    end
+end
+
+@testset "OpenMetrics sums with signed observations" begin
+    for C in (Prometheus.Histogram, Prometheus.Summary), family in (false, true)
+        r = Prometheus.CollectorRegistry()
+        c = if family
+            f = Prometheus.Family{C}("signed", "help", (:route,); registry = r)
+            Prometheus.observe(f[("positive",)], 5.0)
+            f[("signed",)]
+        else
+            C("signed", "help"; registry = r)
+        end
+        suffix = family ? "{route=\"signed\"}" : ""
+        sum_line = "signed_sum" * suffix
+        count_line = "signed_count" * suffix
+        om_request = HTTP.Request("GET", "/metrics", ["Accept" => "application/openmetrics-text"])
+        om() = String(Prometheus.expose(om_request, r; compress = false).body)
+        pt() = sprint(Prometheus.expose, r)
+        Prometheus.observe(c, 5.0)
+        @test occursin(sum_line * " 5\n", om())
+        Prometheus.observe(c, -1.0)
+        @test occursin(sum_line * " 4\n", pt())
+        @test !occursin(sum_line * " ", om())
+        @test occursin(count_line * " 2\n", om()) == (C === Prometheus.Summary)
+        # Once a sum has decreased, it must stay absent from OpenMetrics even
+        # after positive observations bring the total back up.
+        Prometheus.observe(c, 2.0)
+        @test occursin(sum_line * " 6\n", pt())
+        @test !occursin(sum_line * " ", om())
+        Prometheus.observe(c, -10.0)
+        @test occursin(sum_line * " -4\n", pt())
+        @test !occursin(sum_line * " ", om())
+        @test occursin(count_line * " 4\n", om()) == (C === Prometheus.Summary)
+        @test endswith(om(), "# EOF\n")
+        if C === Prometheus.Histogram
+            labels = family ? "route=\"signed\"," : ""
+            @test occursin("signed_bucket{" * labels * "le=\"+Inf\"} 4\n", om())
+        end
+        if family
+            @test occursin("signed_sum{route=\"positive\"} 5\n", om())
+        end
+    end
+    # A negative threshold prohibits the histogram sum even before any negative
+    # observation, and even when the configured bucket has never been populated.
+    for family in (false, true)
+        r = Prometheus.CollectorRegistry()
+        c = if family
+            f = Prometheus.Family{Prometheus.Histogram}("signed", "help", (:route,); buckets = [-1.0, 1.0], registry = r)
+            f[("/",)]
+        else
+            Prometheus.Histogram("signed", "help"; buckets = [-1.0, 1.0], registry = r)
+        end
+        for v in (nothing, 0.5, -0.5)
+            v === nothing || Prometheus.observe(c, v)
+            om = sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r)
+            @test !occursin("signed_sum", om)
+            @test !occursin("signed_count", om)
+            @test occursin("le=\"-1.0\"", om)
+            @test occursin("signed_sum", sprint(Prometheus.expose, r))
+        end
+    end
+end
+
+@testset "Concurrent signed sum updates" begin
+    for C in (Prometheus.Histogram, Prometheus.Summary)
+        r = Prometheus.CollectorRegistry()
+        c = C("signed", "help"; registry = r)
+        @sync for i in 1:8
+            Threads.@spawn for _ in 1:500
+                Prometheus.observe(c, isodd(i) ? 1.0 : -1.0)
+            end
+        end
+        @test c._count == 4000
+        @test c._sum == 0.0
+        @test !occursin("signed_sum", sprint((io, r) -> Prometheus.expose_io(io, r, Prometheus.OPENMETRICS_TEXT_100), r))
+    end
+end
+
 @testset "Prometheus.Counter" begin
     # Constructors and implicit registration
     empty!(Prometheus.DEFAULT_REGISTRY.collectors)
@@ -63,6 +317,15 @@ end
     Prometheus.inc(c, 2)
     @test c.value == 3
     @test_throws Prometheus.ArgumentError Prometheus.inc(c, -1)
+    # Validate the original Real value before Float64 underflow can turn a
+    # negative increment into -0.0 and bypass the negativity check.
+    before = c.value
+    for v in (BigFloat("-1e-400"), -big(1) // big(10)^400)
+        @test v < 0
+        @test iszero(Float64(v))
+        @test_throws Prometheus.ArgumentError Prometheus.inc(c, v)
+        @test c.value == before
+    end
     # Prometheus.collect(...)
     metrics = Prometheus.collect(c)
     @test length(metrics) == 1
@@ -656,6 +919,97 @@ end
         """,
         sprint(Prometheus.expose_metric, gc_alloc_total),
     )
+end
+
+@testset "Concurrent ProcessCollector initialization" begin
+    c = Prometheus.ProcessCollector(; registry = nothing)
+    started = Channel{Nothing}(16)
+    tasks = Task[]
+    lock(c.lock) do
+        for _ in 1:16
+            push!(
+                tasks, Threads.@spawn begin
+                    put!(started, nothing)
+                    Prometheus.initialize_process_collector(c)
+                    (
+                        @atomic(c.initialized), @atomic(c.system_boot_time),
+                        @atomic(c.clock_ticks_per_second), @atomic(c.pagesize),
+                    )
+                end
+            )
+        end
+        for _ in 1:16
+            take!(started)
+        end
+        @test (@atomic c.initialized) === C_NULL
+        @test all(t -> !istaskdone(t), tasks)
+    end
+    results = fetch.(tasks)
+    @test results[1][1] !== C_NULL
+    @test all(==(results[1]), results)
+    # The initialized fast path must not acquire the lock again.
+    task = lock(c.lock) do
+        t = Threads.@spawn Prometheus.initialize_process_collector(c)
+        @test timedwait(() -> istaskdone(t), 10) == :ok
+        t
+    end
+    fetch(task)
+end
+
+@testset "Cached ProcessCollector initialization" begin
+    mktempdir() do dir
+        src = joinpath(dir, "ProcessCollectorCache", "src")
+        mkpath(src)
+        # Isolate the collector source from HTTP's precompile workloads. Initialize a
+        # collector while generating a cache, then verify it initializes again on load.
+        write(
+            joinpath(src, "ProcessCollectorCache.jl"), """
+            module ProcessCollectorCache
+                abstract type Collector end
+                struct CollectorRegistry end
+                include($(repr(joinpath(@__DIR__, "..", "src", "process_collector.jl"))))
+                const COLLECTOR = ProcessCollector(; registry = nothing)
+                initialize_process_collector(COLLECTOR)
+                @assert (@atomic COLLECTOR.initialized) !== C_NULL
+                @atomic COLLECTOR.system_boot_time = -1
+            end
+            """,
+        )
+        script = """
+        pushfirst!(LOAD_PATH, $(repr(dir)))
+        using ProcessCollectorCache
+        c = ProcessCollectorCache.COLLECTOR
+        @assert (@atomic c.initialized) === C_NULL
+        @assert (@atomic c.system_boot_time) == -1
+        ProcessCollectorCache.initialize_process_collector(c)
+        @assert (@atomic c.initialized) !== C_NULL
+        @assert (@atomic c.system_boot_time) >= 0
+        """
+        cmd = `$(Base.julia_cmd()) --startup-file=no --compiled-modules=yes --project=@stdlib -e $script`
+        @test success(addenv(cmd, "JULIA_DEPOT_PATH" => joinpath(dir, "depot")))
+    end
+end
+
+@testset "ProcessCollector without external commands" begin
+    c = Prometheus.ProcessCollector(; registry = nothing)
+    metrics = withenv("PATH" => "") do
+        Prometheus.collect(c)
+    end
+    @test c.clock_ticks_per_second == max(0, Int(Sys.SC_CLK_TCK))
+    if Sys.isunix()
+        @test c.clock_ticks_per_second > 0
+        @test c.pagesize == ccall(:jl_getpagesize, Clong, ()) > 0
+    else
+        @test c.pagesize == 0
+    end
+    if c.system_boot_time > 0
+        names = [m.metric_name for m in metrics]
+        @test "process_cpu_seconds_total" in names
+        @test "process_start_time_seconds" in names
+        @test "process_resident_memory_bytes" in names
+    else
+        @test isempty(metrics)
+    end
 end
 
 @testset "Prometheus.ProcessCollector" begin

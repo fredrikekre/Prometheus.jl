@@ -35,8 +35,12 @@ GCCollector(; kwargs...)
 
 function metric_names(::GCCollector)
     return (
-        "julia_gc_alloc_total", "julia_gc_free_total", "julia_gc_alloc_bytes_total",
-        "julia_gc_live_bytes", "julia_gc_seconds_total", "julia_gc_collections_total",
+        metric_names(Counter, "julia_gc_alloc_total")...,
+        metric_names(Counter, "julia_gc_free_total")...,
+        metric_names(Counter, "julia_gc_alloc_bytes_total")...,
+        "julia_gc_live_bytes",
+        metric_names(Counter, "julia_gc_seconds_total")...,
+        metric_names(Counter, "julia_gc_collections_total")...,
     )
 end
 

@@ -11,13 +11,27 @@ if VERSION >= v"1.11.0-DEV.469"
             Counter, Gauge, Histogram, Summary, GCCollector, ProcessCollector,
             inc, dec, set, set_to_current_time, observe, @inprogress, @time,
             Family, labels, remove, clear,
-            expose
+            expose,
+            Collector, metric_names, collect!, Metric, Sample
         """
         eval(Meta.parse(str))
     end
 end
 
+# TODO: Simplify the interface for subtyping Collector. Implementing collect! currently
+# requires building Metric and Sample objects by hand, e.g.
+# `Sample(nothing, nothing, nothing, value)`. Options:
+#  - Document a pattern where a custom collector holds built-in collectors (a Gauge or
+#    Family{Gauge} with `registry = nothing`), updates them in collect!, and delegates
+#    collect! and metric_names to them. Metric and Sample could then become internal again.
+#  - Add a built-in callback-based counter (cf. CounterFunc in client_golang) for mirroring
+#    external cumulative values, which the delegation pattern cannot express since a
+#    Counter cannot be set.
+#  - Alternatively, add convenience constructors such as `Sample(value; suffix, labels)`
+#    and `Metric(type, name, help, value::Real)`, and validate the metric type string.
 abstract type Collector end
+
+metric_names(::Type{<:Collector}, name::String) = (name,)
 
 #########
 # Utils #
@@ -125,7 +139,7 @@ mutable struct Counter <: Collector
             registry::Union{CollectorRegistry, Nothing} = DEFAULT_REGISTRY,
         )
         initial_value = 0.0
-        counter = new(verify_metric_name(metric_name), help, initial_value)
+        counter = new(verify_counter_name(metric_name), help, initial_value)
         if registry !== nothing
             register(registry, counter)
         end
@@ -153,7 +167,28 @@ Construct a Counter collector.
 Counter(::String, ::String; kwargs...)
 
 function metric_names(counter::Counter)
-    return (counter.metric_name,)
+    return metric_names(Counter, counter.metric_name)
+end
+
+# A counter name must keep a non-empty base name after OpenMetrics strips the `_total`
+# suffix, so `_total` on its own is rejected.
+function verify_counter_name(name::String)
+    verify_metric_name(name)
+    if name == "_total"
+        throw(ArgumentError("metric name \"_total\" is invalid for a counter: the name must not be empty without the \"_total\" suffix"))
+    end
+    return name
+end
+
+function counter_names(name::String)
+    base = endswith(name, "_total") ? String(chop(name; tail = length("_total"))) : name
+    return base, base * "_total"
+end
+
+function metric_names(::Type{Counter}, name::String)
+    # Reserve both OpenMetrics metadata and sample names, including the name
+    # used by Prometheus text exposition.
+    return counter_names(name)
 end
 
 """
@@ -161,13 +196,14 @@ end
 
 Increment the value of the counter with `v`. The value defaults to `v = 1`.
 
-Throw a `Prometheus.ArgumentError` if `v < 0` (a counter must not decrease).
+Throw a `Prometheus.ArgumentError` if `v < 0` (a counter must not decrease) or `v` is
+`NaN`. The counter is left unchanged when the value is rejected.
 """
 function inc(counter::Counter, v::Real = 1.0)
-    if v < 0
-        throw(ArgumentError("invalid value $v: a counter must not decrease"))
-    end
-    @atomic counter.value += convert(Float64, v)
+    v < 0 && throw(ArgumentError("invalid value $v: a counter must not decrease"))
+    v = convert(Float64, v)
+    isnan(v) && throw(ArgumentError("invalid value NaN for counter increment"))
+    @atomic counter.value += v
     return nothing
 end
 
@@ -305,6 +341,7 @@ mutable struct Histogram <: Collector
     const buckets::Vector{Float64}
     @atomic _count::Int
     @atomic _sum::Float64
+    @atomic _negative_observations::Int
     const bucket_counters::Vector{Threads.Atomic{Int}}
 
     function Histogram(
@@ -313,7 +350,9 @@ mutable struct Histogram <: Collector
         )
         # Make a copy of and verify buckets
         buckets = copy(buckets)
-        issorted(buckets) || throw(ArgumentError("buckets must be sorted"))
+        if any(isnan, buckets) || !all(i -> buckets[i - 1] < buckets[i], 2:length(buckets))
+            throw(ArgumentError("buckets must be strictly increasing and not NaN"))
+        end
         length(buckets) > 0 && buckets[end] != Inf && push!(buckets, Inf)
         length(buckets) < 2 && throw(ArgumentError("must have at least two buckets"))
         initial_sum = 0.0
@@ -321,7 +360,7 @@ mutable struct Histogram <: Collector
         bucket_counters = [Threads.Atomic{Int}(0) for _ in 1:length(buckets)]
         histogram = new(
             verify_metric_name(metric_name), help, buckets,
-            initial_count, initial_sum, bucket_counters,
+            initial_count, initial_sum, 0, bucket_counters,
         )
         if registry !== nothing
             register(registry, histogram)
@@ -341,7 +380,8 @@ Construct a Histogram collector.
 
 **Keyword arguments**
  - `buckets :: Vector{Float64}`: the upper bounds for the histogram buckets. The buckets
-   must be sorted. `Inf` will be added as a last bucket if not already included. The default
+   must be strictly increasing and must not contain `NaN`. `Inf` will be added as a last
+   bucket if not already included. The default
    buckets are `DEFAULT_BUCKETS = $(DEFAULT_BUCKETS)`.
  - `registry :: Prometheus.CollectorRegistry`: the registry in which to register the
    collector. If not specified the default registry is used. Pass `registry = nothing` to
@@ -354,9 +394,12 @@ Construct a Histogram collector.
 Histogram(::String, ::String; kwargs...)
 
 function metric_names(histogram::Histogram)
+    return metric_names(Histogram, histogram.metric_name)
+end
+
+function metric_names(::Type{Histogram}, name::String)
     return (
-        histogram.metric_name * "_count", histogram.metric_name * "_sum",
-        histogram.metric_name,
+        name * "_count", name * "_sum", name * "_bucket", name,
     )
 end
 
@@ -366,11 +409,26 @@ end
 Add the observed value `v` to the histogram.
 This increases the sum and count of the histogram with `v` and `1`, respectively, and
 increments the counter for all buckets containing `v`.
+
+Negative observations are accepted. Prometheus text output includes their sum, but
+OpenMetrics output omits the sum after the first negative observation, or whenever
+the histogram has negative bucket thresholds. OpenMetrics requires sums to behave
+as counters. When the sum is omitted, OpenMetrics also omits `_count`; the count
+remains available from the `+Inf` bucket. Prometheus text still exposes `_count`.
+
+Throw a `Prometheus.ArgumentError`, leaving the histogram unchanged, if `v` is `NaN` or
+infinite.
 """
 function observe(histogram::Histogram, v::Real)
     v = convert(Float64, v)
-    @atomic histogram._count += 1
+    isfinite(v) || throw(ArgumentError("invalid value $v for observation: must be finite"))
+    # Publish negative observations before modifying the sum, so concurrent scrapes
+    # cannot expose a decreasing sum as an OpenMetrics counter. Observations are finite,
+    # so the sum cannot become NaN: once it overflows to ±Inf, finite values leave it
+    # unchanged.
+    v < 0 && (@atomic histogram._negative_observations += 1)
     @atomic histogram._sum += v
+    @atomic histogram._count += 1
     for (bucket, bucket_counter) in zip(histogram.buckets, histogram.bucket_counters)
         # TODO: Iterate in reverse and break early
         if v <= bucket
@@ -383,8 +441,14 @@ end
 function collect!(metrics::Vector, histogram::Histogram)
     label_names = LabelNames(("le",))
     samples = Vector{Sample}(undef, 2 + length(histogram.buckets))
-    samples[1] = Sample("_count", nothing, nothing, @atomic(histogram._count))
-    samples[2] = Sample("_sum", nothing, nothing, @atomic(histogram._sum))
+    count = @atomic histogram._count
+    # Read the sum before checking negative observations: an update that could
+    # decrease this snapshot must already have published its negative observation.
+    sum = @atomic histogram._sum
+    openmetrics_sum = histogram.buckets[1] >= 0 && (@atomic histogram._negative_observations) == 0
+    # OpenMetrics permits a histogram _count sample if and only if _sum is present.
+    samples[1] = Sample("_count", nothing, nothing, count; openmetrics = openmetrics_sum)
+    samples[2] = Sample("_sum", nothing, nothing, sum; openmetrics = openmetrics_sum)
     for i in 1:length(histogram.buckets)
         sample = Sample(
             "_bucket", label_names,
@@ -409,6 +473,7 @@ mutable struct Summary <: Collector
     const help::String
     @atomic _count::Int
     @atomic _sum::Float64
+    @atomic _negative_observations::Int
 
     function Summary(
             metric_name::String, help::String;
@@ -416,7 +481,7 @@ mutable struct Summary <: Collector
         )
         initial_count = 0
         initial_sum = 0.0
-        summary = new(verify_metric_name(metric_name), help, initial_count, initial_sum)
+        summary = new(verify_metric_name(metric_name), help, initial_count, initial_sum, 0)
         if registry !== nothing
             register(registry, summary)
         end
@@ -446,27 +511,42 @@ Construct a Summary collector.
 Summary(::String, ::String; kwargs...)
 
 function metric_names(summary::Summary)
-    return (summary.metric_name * "_count", summary.metric_name * "_sum", summary.metric_name)
+    return metric_names(Summary, summary.metric_name)
 end
+
+metric_names(::Type{Summary}, name::String) = (name * "_count", name * "_sum", name)
 
 """
     Prometheus.observe(summary::Summary, v::Real)
 
 Add the observed value `v` to the summary.
 This increases the sum and count of the summary with `v` and `1`, respectively.
+
+Negative observations are accepted. Prometheus text output includes their sum, but
+OpenMetrics output omits the sum after the first negative observation because it can
+no longer behave as a counter. The count is still exposed.
+
+Throw a `Prometheus.ArgumentError`, leaving the summary unchanged, if `v` is `NaN` or
+infinite.
 """
 function observe(summary::Summary, v::Real)
+    v = convert(Float64, v)
+    isfinite(v) || throw(ArgumentError("invalid value $v for observation: must be finite"))
+    # See observe(::Histogram, ::Real) for the ordering.
+    v < 0 && (@atomic summary._negative_observations += 1)
+    @atomic summary._sum += v
     @atomic summary._count += 1
-    @atomic summary._sum += convert(Float64, v)
     return nothing
 end
 
 function collect!(metrics::Vector, summary::Summary)
+    sum = @atomic summary._sum
+    openmetrics_sum = (@atomic summary._negative_observations) == 0
     metric = Metric(
         "summary", summary.metric_name, summary.help,
         [
             Sample("_count", nothing, nothing, @atomic(summary._count)),
-            Sample("_sum", nothing, nothing, @atomic(summary._sum)),
+            Sample("_sum", nothing, nothing, sum; openmetrics = openmetrics_sum),
         ]
     )
     push!(metrics, metric)
@@ -630,6 +710,7 @@ struct LabelNames{N}
         for label_name in label_names
             verify_label_name(String(label_name))
         end
+        allunique(label_names) || throw(ArgumentError("label names must be unique"))
         return new{N}(label_names)
     end
 end
@@ -704,6 +785,12 @@ struct Family{C, N, F} <: Collector
             return C(metric_name, help, args...; kwargs..., registry = nothing)::C
         end
         labels = LabelNames(label_names)
+        if C === Histogram && :le in labels.label_names
+            throw(ArgumentError("label name \"le\" is reserved for histogram buckets"))
+        end
+        # Construct (and discard) one child so that invalid arguments (e.g. histogram
+        # buckets) are reported here instead of on the first call to `labels`.
+        constructor()
         N = length(labels.label_names)
         children = Dict{LabelValues{N}, C}()
         lock = ReentrantLock()
@@ -745,6 +832,9 @@ label values encountered a new collector of type `C <: Collector` will be create
       ```
       where the field names are used for the label names.
 
+Label names must be unique. Histogram families must not use `le`, which is reserved for
+bucket boundaries.
+
 **Keyword arguments**
  - `registry :: Prometheus.CollectorRegistry`: the registry in which to register the
    collector. If not specified the default registry is used. Pass `registry = nothing` to
@@ -770,8 +860,8 @@ Prometheus.inc(Prometheus.labels(counter_family, (target="/api", status_code=200
 """
 Family{C}(::String, ::String, ::Any; kwargs...) where {C}
 
-function metric_names(family::Family)
-    return (family.metric_name,)
+function metric_names(family::Family{C}) where {C}
+    return metric_names(C, family.metric_name)
 end
 
 """
@@ -888,7 +978,7 @@ function collect!(metrics::Vector, family::Family{C}) where {C}
             # Unwrap and rewrap samples with the labels
             child_samples = child_metric.samples
             if child_samples isa Sample
-                push!(samples, Sample(child_samples.suffix, label_names, label_values, child_samples.value))
+                push!(samples, Sample(child_samples.suffix, label_names, label_values, child_samples.value; openmetrics = child_samples.openmetrics))
             else
                 @assert(child_samples isa Vector{Sample})
                 for child_sample in child_samples
@@ -902,13 +992,13 @@ function collect!(metrics::Vector, family::Family{C}) where {C}
                         # TODO: Bypass constructor verifications
                         merged_names = LabelNames((label_names.label_names..., child_sample.label_names.label_names...))
                         merged_values = LabelValues((label_values.label_values..., child_sample.label_values.label_values...))
-                        push!(samples, Sample(child_sample.suffix, merged_names, merged_values, child_sample.value))
+                        push!(samples, Sample(child_sample.suffix, merged_names, merged_values, child_sample.value; openmetrics = child_sample.openmetrics))
                     else
                         @assert(
                             (child_sample.label_names === nothing) ===
                                 (child_sample.label_values === nothing)
                         )
-                        push!(samples, Sample(child_sample.suffix, label_names, label_values, child_sample.value))
+                        push!(samples, Sample(child_sample.suffix, label_names, label_values, child_sample.value; openmetrics = child_sample.openmetrics))
                     end
                 end
             end
@@ -958,14 +1048,16 @@ struct Sample
     label_names::Union{LabelNames, Nothing}
     label_values::Union{LabelValues, Nothing}
     value::Float64
+    openmetrics::Bool # Whether the sample can be emitted in OpenMetrics.
     function Sample(
             suffix::Union{String, Nothing},
             label_names::Union{Nothing, LabelNames{N}},
             label_values::Union{Nothing, LabelValues{N}},
-            value::Real,
+            value::Real;
+            openmetrics::Bool = true,
         ) where {N}
         @assert((label_names === nothing) === (label_values === nothing))
-        return new(suffix, label_names, label_values, value)
+        return new(suffix, label_names, label_values, value, openmetrics)
     end
 end
 
@@ -1017,10 +1109,7 @@ function expose_metric(io::IO, metric::Metric, format::MetricFormat = PROM_TEXT_
     # Spec: "The MetricFamily name of a Counter MetricFamily MUST NOT include
     # the `_total` suffix."
     header_name, sample_name = if format isa OpenMetrics && metric.type == "counter"
-        base = endswith(metric.metric_name, "_total") ?
-            chop(metric.metric_name; tail = length("_total")) :
-            metric.metric_name
-        (base, base * "_total")
+        counter_names(metric.metric_name)
     else
         (metric.metric_name, metric.metric_name)
     end
@@ -1030,6 +1119,7 @@ function expose_metric(io::IO, metric::Metric, format::MetricFormat = PROM_TEXT_
     println(io, "# TYPE ", header_name, " ", metric.type)
     samples = metric.samples
     if samples isa Sample
+        format isa OpenMetrics && !samples.openmetrics && return
         # Single sample, no labels
         @assert(samples.label_names === nothing)
         @assert(samples.label_values === nothing)
@@ -1042,6 +1132,7 @@ function expose_metric(io::IO, metric::Metric, format::MetricFormat = PROM_TEXT_
         # Multiple samples, might have labels
         @assert(samples isa Vector{Sample})
         for sample in samples
+            format isa OpenMetrics && !sample.openmetrics && continue
             # Print metric name (with `_total` for OpenMetrics counters)
             print(io, sample_name)
             # Print potential suffix

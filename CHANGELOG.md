@@ -5,6 +5,44 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+### Added
+ - Document the custom collector interface with an executable temperature collector example.
+   `Collector`, `metric_names`, `collect!`, `Metric`, and `Sample` are now marked `public`.
+   The documentation explains that counters must reserve both `name` and `name_total`, and
+   that `Prometheus.metric_names(Prometheus.Counter, name)` returns both. ([#41])
+### Changed
+ - OpenMetrics output omits histogram and summary `_sum` samples after a negative
+   observation, and histogram `_sum` samples whenever bucket thresholds include negative
+   values. These optional sums cannot have counter semantics under OpenMetrics 1.0.0.
+   Negative observations remain accepted and Prometheus text output still includes sums.
+   When a histogram sum is omitted, its `_count` sample is also omitted as required by
+   OpenMetrics; the count remains available in the `+Inf` bucket. ([#41])
+ - `inc(::Counter, NaN)` and `observe(::Union{Histogram, Summary}, v)` with `NaN` or infinite
+   `v` now throw a `Prometheus.ArgumentError` before changing any values, counts, or
+   buckets, so histogram and summary sums can never become `NaN`. Gauges continue to accept
+   `NaN`. ([#41])
+ - Registering collectors whose names collide after OpenMetrics `_total` normalization now
+   throws an `ArgumentError`, even though such combinations produce valid Prometheus text
+   format output. For example, `Counter("foo")` together with `Gauge("foo_total")`, or a
+   user metric named `julia_gc_alloc` alongside the built-in `GCCollector`, was previously
+   accepted. Rename one of the colliding metrics if this affects you. ([#41])
+### Fixed
+ - Read process clock-tick and page-size parameters from Julia instead of invoking
+   `getconf`, so process metrics also work when the command is absent from `PATH`. ([#41])
+ - Serialize first-use `ProcessCollector` initialization so concurrent scrapes share a
+   fully initialized set of process parameters. ([#41])
+ - Require strictly increasing histogram bucket boundaries and reject `NaN`, preventing
+   duplicate bucket samples (including equivalent `-0.0` and `0.0` boundaries). Invalid
+   buckets for histogram families are now reported when the family is constructed instead
+   of on the first call to `labels`. ([#41])
+ - Reject duplicate family label names and the reserved `le` label on histogram families
+   during construction, before they can produce invalid samples. ([#41])
+ - Reject counter name collisions introduced by OpenMetrics `_total` normalization,
+   including counters in families and the built-in GC and process collectors. ([#41])
+ - Reserve generated `_count`, `_sum`, and `_bucket` metric names when registering
+   histogram and summary families, and reserve `_bucket` for standalone histograms. ([#41])
+
 ## [v1.7.0] - 2026-11-28
 ### Added
  - New method `expose(::HTTP.Request, reg = DEFAULT_REGISTRY; compress = true)` that returns
@@ -160,3 +198,4 @@ See [README.md](README.md) for details and documentation.
 [#36]: https://github.com/fredrikekre/Prometheus.jl/issues/36
 [#38]: https://github.com/fredrikekre/Prometheus.jl/issues/38
 [#39]: https://github.com/fredrikekre/Prometheus.jl/issues/39
+[#41]: https://github.com/fredrikekre/Prometheus.jl/issues/41
